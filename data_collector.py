@@ -158,6 +158,15 @@ DEFAULTS = {
     "settle": 3.0,                # s to wait after a move (motion + autofocus)
     "settle_long_zoom": 5.0,      # s at 12x and above (longer focus travel)
     "operator_backoff": 900,      # s to pause sweeps after a manual PTZ move
+    # Home: where the zoom lens (at 1x) sees the same road as the fixed lens.
+    # Every sweep starts there, whatever direction the lens was left in (an
+    # operator may leave it facing a wall). Found by turning the lens in
+    # home_scan_step° steps and matching each frame against the fixed lens.
+    "home_scan_step": 30,
+    "home_scan_elevation": 5,     # ° below level for the search
+    "home_retry": 1800,           # s before searching again after a failed search (night)
+    "home_recheck_misses": 6,     # sweeps in a row with no lens match at home → search again
+    "home_recheck_every": 21600,  #   but at most this often (s)
     "min_free_gb": 50,            # stop writing below this much free disk
     "max_per_day": 6000,          # per camera per lens
 }
@@ -254,6 +263,11 @@ class Camera:
         self.prev_thumb = None
         self.motion = (0.0, 0.0)       # (time, smoothed frame-to-frame change of the fixed lens)
         self.prior_file = os.path.join(os.path.dirname(SETTINGS_JSON), f"road_vp_{self.name}.json")
+        self.home_file = os.path.join(os.path.dirname(SETTINGS_JSON), f"ptz_home_{self.name}.json")
+        self.home = self._load_home()
+        self.home_tried = 0.0
+        self.home_misses = 0
+        self.match_inliers = 0
         self.prior_pts = self._load_prior()
         self.prior_dirty = 0
 
@@ -544,15 +558,18 @@ class Camera:
         meta.update(extra or {})
         return {"vp": vp, "cones": cones, "saved": self.save("ptz", jpeg, meta, cfg), "blank": False, "img": img}
 
-    def fixed_to_ptz(self, ptz_img, cfg: dict):
+    def fixed_to_ptz(self, ptz_img, cfg: dict, fimg=None):
         """Function (u, v) in the fixed lens's frame → (pan°, tilt°) offset
         from where the zoom lens points now (at 1x), from matching the two
         lenses' images; None when they don't match."""
-        fjpeg = self.snapshot(self.fixed_channel)
-        fimg = decode(fjpeg) if fjpeg else None
+        self.match_inliers = 0
+        if fimg is None:
+            fjpeg = self.snapshot(self.fixed_channel)
+            fimg = decode(fjpeg) if fjpeg else None
         if fimg is None or ptz_img is None:
             return None, None
         A, n = RG.match_lenses(fimg, ptz_img)
+        self.match_inliers = n
         if A is None:
             log.debug("%s lens match failed (%d matches)", self.ip, n)
             return None, fimg
@@ -576,6 +593,82 @@ class Camera:
         self.match_scale = scale
         return to_angles, fimg
 
+    # ── home: zoom lens looking where the fixed lens looks ──
+    def _load_home(self) -> dict | None:
+        try:
+            with open(self.home_file) as f:
+                h = json.load(f)
+            return {"azimuth": int(h["azimuth"]), "elevation": int(h["elevation"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _save_home(self, az: int, el: int, inliers: int):
+        self.home = {"azimuth": az % 3600, "elevation": el}
+        try:
+            os.makedirs(os.path.dirname(self.home_file), exist_ok=True)
+            with open(self.home_file + ".part", "w") as f:
+                json.dump({**self.home, "inliers": inliers,
+                           "found": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}, f)
+            os.replace(self.home_file + ".part", self.home_file)
+        except OSError as e:
+            log.warning("%s cannot save PTZ home: %s", self.ip, e)
+
+    def _look(self, az: int, el: int, cfg: dict):
+        """Zoom lens at 1x to (az, el); its frame matched against the fixed
+        lens → to_angles or None. Not saved to the dataset."""
+        if last_operator_ptz() >= self.sweep_started:
+            raise self.OperatorTookOver()
+        if not self.ptz_goto(az, el, 10):
+            return None
+        self.ptz_settled(timeout=12)      # a long swing takes several seconds
+        time.sleep(1.5)                   # then autofocus
+        jpeg = self.snapshot(PTZ_CHANNEL)
+        img = decode(jpeg) if jpeg else None
+        return self.fixed_to_ptz(img, cfg)[0] if img is not None else None
+
+    def find_home(self, start: dict, cfg: dict) -> bool:
+        """Turn the zoom lens until its 1x view overlaps the fixed lens's,
+        then centre it on the road point the fixed lens sees (or the middle
+        of the fixed view). Takes about a minute; raises OperatorTookOver."""
+        self.home_tried = time.time()
+        step = int(cfg["home_scan_step"] * 10)
+        el = int(cfg["home_scan_elevation"] * 10)
+        az0 = start["azimuth"]
+        best = None
+        # one direction, a step at a time: short moves, sharp frames
+        for d in range(0, 3600, step):
+            az = (az0 + d) % 3600
+            to_angles = self._look(az, el, cfg)
+            if to_angles and (best is None or self.match_inliers > best[2]):
+                best = (az, el, self.match_inliers, to_angles)
+            if best and best[2] >= 80:
+                break               # clear match: no need to look further round
+        if not best:
+            log.info("%s PTZ home: zoom lens never matched the fixed lens (night, or a blocked view) — retry in %ds",
+                     self.ip, cfg["home_retry"])
+            return False
+        az, el, n, to_angles = best
+        target = self.road_from_fixed(cfg) or self.road_prior() or (0.5, 0.4)
+        # centre the target; the match may not cover it from here, so allow
+        # extrapolating up to half a frame, then check from the new position
+        for _ in range(2):
+            pt = to_angles(*target, margin=0.6)
+            if not pt:
+                break
+            pan, tilt = pt
+            if abs(pan) < 1.5 and abs(tilt) < 1.5:
+                break
+            az, el = (az + round(pan * 10)) % 3600, el + round(tilt * 10)
+            nxt = self._look(az, el, cfg)
+            if not nxt:
+                break
+            to_angles, n = nxt, self.match_inliers
+        self._save_home(az, el, n)
+        self.home_misses = 0
+        log.info("%s PTZ home found: azimuth %.1f°, elevation %.1f° (%d matching points; was left at %.1f°)",
+                 self.ip, az / 10, el / 10, n, start["azimuth"] / 10)
+        return True
+
     def sweep(self, cfg: dict):
         start = self.ptz_settled(timeout=5)
         if not start:
@@ -590,13 +683,23 @@ class Camera:
         self.blank = 0
         self.sweep_started = time.time() - 1
         try:
-            az1, el1 = start["azimuth"], start["elevation"]
-            # 1x from the current heading
-            r = self.shot(az1, el1, 1, cfg, {"step": "overview"})
+            now = time.time()
+            if load_image_libs() and self.fixed_channel and (
+                    (not self.home and now - self.home_tried >= cfg["home_retry"]) or
+                    (self.home and self.home_misses >= cfg["home_recheck_misses"]
+                     and now - self.home_tried >= cfg["home_recheck_every"])):
+                self.find_home(start, cfg)
+            # 1x from home (the zoom lens looking where the fixed lens looks),
+            # else from wherever the lens was left
+            az1, el1 = (self.home["azimuth"], self.home["elevation"]) if self.home else \
+                       (start["azimuth"], start["elevation"])
+            r = self.shot(az1, el1, 1, cfg, {"step": "overview", "from_home": bool(self.home)})
             n += bool(r and r["saved"])
             vp = r["vp"] if r and not r["blank"] else None
             cones = r["cones"] if r else []
             to_angles, fimg = self.fixed_to_ptz(r["img"], cfg) if r and r["img"] is not None else (None, None)
+            if self.home:
+                self.home_misses = 0 if to_angles else self.home_misses + 1
 
             # work zone: zoom on the cones themselves (also on curved roads).
             # The fixed lens sees more of the road than the zoom lens at 1x,
