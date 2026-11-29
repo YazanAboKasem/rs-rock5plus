@@ -183,6 +183,8 @@ DEFAULTS = {
     "home_retry": 1800,           # s before searching again after a failed search (night)
     "home_recheck_misses": 6,     # sweeps in a row with no lens match at home → search again
     "home_recheck_every": 21600,  #   but at most this often (s)
+    "reaim_deg": 8,               # road point this far (tilt; 2x for pan) from the 1x centre → look again from there
+    "home_below_road": 5,         # ° the home looks below the road's far end (horizon in the upper third)
     "min_free_gb": 50,            # stop writing below this much free disk
     "max_per_day": 15000,         # per camera per lens
 }
@@ -685,6 +687,7 @@ class Camera:
             if not pt:
                 break
             pan, tilt = pt
+            tilt += cfg["home_below_road"]     # road's far end in the upper part of the view
             if abs(pan) < 1.5 and abs(tilt) < 1.5:
                 break
             az, el = (az + round(pan * 10)) % 3600, el + round(tilt * 10)
@@ -795,6 +798,24 @@ class Camera:
                 pan, tilt = road
                 az0, el0 = az1 + round(pan * 10), el1 + round(tilt * 10)
                 aimed, aim_by = True, "fixed"
+                if abs(tilt) > cfg["reaim_deg"] or abs(pan) > 2 * cfg["reaim_deg"]:
+                    # Far from the zoom frame's centre the two lenses' mapping
+                    # is off by several degrees (lens distortion at the edge;
+                    # 4° on q8b11 put 6x+ in the sky). Look again from there:
+                    # near the centre it is accurate. That spot is a better
+                    # home too — the road's far end in the middle of the view.
+                    r = self.shot(az0, el0, 1, cfg, {"step": "reaim"})
+                    n += bool(r and r["saved"])
+                    ta2 = self.fixed_to_ptz(r["img"], cfg)[0] if r and r["img"] is not None else None
+                    road2 = (self.road_from_fixed(cfg) or self.road_prior()) if ta2 else None
+                    road2 = ta2(*road2) if road2 else None
+                    if road2:
+                        az0, el0 = az0 + round(road2[0] * 10), el0 + round(road2[1] * 10)
+                        if self.home and abs(road2[1]) < cfg["reaim_deg"] and self.match_inliers >= 30:
+                            hel = el0 + int(cfg["home_below_road"] * 10)
+                            log.info("%s PTZ home moved under the road's far end: %.1f°/%.1f° → %.1f°/%.1f°",
+                                     self.ip, az1 / 10, el1 / 10, az0 / 10, hel / 10)
+                            self._save_home(az0, hel, self.match_inliers)
             elif vp and vp[2] >= cfg["vp_min_conf"]:
                 pan, tilt = self.frame_to_angles(vp[0], vp[1], 1, cfg)
                 az0, el0 = az1 + round(pan * 10), el1 + round(tilt * 10)
