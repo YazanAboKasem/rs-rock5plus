@@ -1393,6 +1393,37 @@ def on_message(ws, message):
         threading.Thread(target=do_restart_service, daemon=True).start()
 
 
+def _agent_health() -> dict:
+    """Code version and whether the other agents run, sent with the hello:
+    the WebSocket is often the only way a device's state reaches the server
+    (no terminal when device_stats.py, which opens it, is down)."""
+    h = {}
+    try:
+        h["code"] = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"],
+                                   capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        pass
+    running = set()
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    argv = f.read().decode(errors="ignore").split("\0")[:2]
+            except OSError:
+                continue
+            for name in ("device_stats.py", "data_collector.py", "mediamtx"):
+                if any(os.path.basename(a) == name for a in argv):
+                    running.add(name)
+    h["running"] = sorted(running)
+    if "device_stats.py" not in running:
+        try:
+            with open("/tmp/device-stats.log", errors="ignore") as f:
+                h["device_stats_log"] = f.read()[-700:]
+        except OSError as e:
+            h["device_stats_log"] = f"(no log: {e})"
+    return h
+
+
 def on_open(ws):
     global ws_connected, _current_ws
     ws_connected = True
@@ -1408,7 +1439,8 @@ def on_open(ws):
         "server_id": SERVER_ID,
         "jetson_name": SERVER_ID,
         "version": "2.0.0",
-        "timestamp": time.time()
+        "timestamp": time.time(),
+        "health": _agent_health(),
     })
 
     # Start Heartbeat sender thread
