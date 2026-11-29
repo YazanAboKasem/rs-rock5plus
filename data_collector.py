@@ -47,6 +47,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -113,8 +114,8 @@ DEFAULTS = {
     "enabled": True,
     "fixed_interval": 5,          # s between fixed-lens snapshots
     "fixed_keep_every": 300,      # s — keep one even if the scene looks unchanged
-    "sweep_interval": 180,        # s between PTZ sweeps
-    "idle_sweep_interval": 900,   # s between sweeps after idle_after sweeps found no road
+    "sweep_interval": 30,         # s between PTZ sweeps (a sweep itself takes 1–2 min)
+    "idle_sweep_interval": 300,   # s between sweeps after idle_after sweeps found no road
     "idle_after": 3,              #   (parked in a yard, facing a wall, ...)
     "fixed_diff": 5.0,            # mean abs diff (0..255) of 64x36 thumbnails that counts as a new scene
     # [optical zoom, [pan offsets °], [tilt offsets °, + = down]] around the
@@ -155,6 +156,21 @@ DEFAULTS = {
     "cone_centre_zoom": 4,
     "cone_zoom": 8,
     "far_cones": 3,
+    # Variety for training: every sweep picks its zooms and offsets afresh,
+    # so the same work zone is shot from many framings. Zooms per target are
+    # drawn from these lists; extra_cones more cones (not only the farthest)
+    # are picked at random; each shot is nudged by up to jitter x the frame
+    # size (tilt biased downwards: the road, not the sky).
+    "cone_centre_zooms": [2, 3, 4, 5],
+    "far_cone_zooms": [6, 8, 10, 12],
+    "extra_cones": 3,
+    "extra_cone_zooms": [3, 4, 6, 8],
+    "jitter": 0.2,
+    # After a sweep the zoom lens stays on the work zone (the cones, else the
+    # far road) at park_zoom instead of going back where it was, so the
+    # dashboard's zoom view shows the diversion.
+    "park_on_work_zone": True,
+    "park_zoom": 3,
     "settle": 3.0,                # s to wait after a move (motion + autofocus)
     "settle_long_zoom": 5.0,      # s at 12x and above (longer focus travel)
     "operator_backoff": 900,      # s to pause sweeps after a manual PTZ move
@@ -168,7 +184,7 @@ DEFAULTS = {
     "home_recheck_misses": 6,     # sweeps in a row with no lens match at home → search again
     "home_recheck_every": 21600,  #   but at most this often (s)
     "min_free_gb": 50,            # stop writing below this much free disk
-    "max_per_day": 6000,          # per camera per lens
+    "max_per_day": 15000,         # per camera per lens
 }
 TIMEOUT = 8
 FIXED_CHANNEL = 201
@@ -211,8 +227,12 @@ def load_cameras() -> list:
     return list(cams.values())
 
 
-def last_operator_ptz() -> float:
-    """Epoch time of the latest dashboard PTZ command, 0 if none seen."""
+def last_operator_ptz(keys=None) -> float:
+    """Epoch time of the latest dashboard PTZ move of this camera (its
+    dashboard keys, e.g. cam1/cam2; None = any camera), 0 if none seen.
+    camera-control.py logs every executed move as "[camN] → ACTION". A bare
+    "ptz.command" is not enough: the dashboard also sends one (action
+    "status") just to read the position when someone opens the zoom view."""
     try:
         with open(CAMERA_CONTROL_LOG, "rb") as f:
             f.seek(0, 2)
@@ -221,7 +241,8 @@ def last_operator_ptz() -> float:
     except OSError:
         return 0.0
     for line in reversed(tail):
-        if "ptz.command" in line:
+        m = re.search(r"\[([\w-]+)\] → ", line)
+        if m and (keys is None or m.group(1) in keys):
             try:
                 return dt.datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S").timestamp()
             except ValueError:
@@ -243,6 +264,7 @@ class Camera:
         self.auth = HTTPDigestAuth(c["user"], c["password"])
         self.device = device
         self.has_ptz = c["has_ptz"]
+        self.keys = set(c["keys"])
         self.name = c["ip"].replace(".", "_")
         self.counts = {}            # (date, lens) -> saved today
         self.last_size = {}         # lens -> size of last kept jpeg
@@ -520,6 +542,13 @@ class Camera:
         return (math.degrees(math.atan((x - 0.5) * 2 * th)),
                 math.degrees(math.atan((y - 0.5) * 2 * tv)))
 
+    def nudge(self, zoom: float, cfg: dict) -> tuple[int, int]:
+        """Random (Δaz, Δel) in 0.1° for framing variety at this zoom."""
+        h = cfg["hfov_1x"] / zoom ** cfg["zoom_fov_exponent"]
+        j = cfg["jitter"]
+        return (round(random.uniform(-j, j) * h * 10),
+                round(random.uniform(-0.4 * j, j) * h * 1440 / 2560 * 10))
+
     class OperatorTookOver(Exception):
         pass
 
@@ -527,7 +556,7 @@ class Camera:
         """Move, settle, snapshot, save. Returns {"vp", "cones", "saved",
         "blank", "img"} or None. Frames with no detail (sky, a wall up close,
         noise-only night frames at long zoom) are not saved."""
-        if last_operator_ptz() >= self.sweep_started:
+        if last_operator_ptz(self.keys) >= self.sweep_started:
             raise self.OperatorTookOver()
         z = int(round(zoom * 10))
         if not self.ptz_goto(az, el, z):
@@ -616,7 +645,7 @@ class Camera:
     def _look(self, az: int, el: int, cfg: dict):
         """Zoom lens at 1x to (az, el); its frame matched against the fixed
         lens → to_angles or None. Not saved to the dataset."""
-        if last_operator_ptz() >= self.sweep_started:
+        if last_operator_ptz(self.keys) >= self.sweep_started:
             raise self.OperatorTookOver()
         if not self.ptz_goto(az, el, 10):
             return None
@@ -679,7 +708,7 @@ class Camera:
             self.backoff_until = time.time() + cfg["operator_backoff"]
             self.expected_pos = None
             return
-        n, aimed, n_cones, restore, how = 0, False, 0, True, ""
+        n, aimed, n_cones, restore, how, park, moving = 0, False, 0, True, "", None, False
         self.blank = 0
         self.sweep_started = time.time() - 1
         try:
@@ -714,16 +743,26 @@ class Camera:
                 fc = [(b, a) for b, a in fc if a]
                 if len(fc) >= 3:
                     cones, pts, how = [b for b, _ in fc], [a for _, a in fc], "fixed"
+            # Long zoom from a moving car is a smear (night shutter); keep 12x/25x
+            # for when the car stands still — a TMA parked at a work zone.
+            moving = time.time() - self.motion[0] < 60 and self.motion[1] > cfg["moving_diff"]
+            zcap = cfg["max_zoom_moving"] if moving else 99
+            pick = lambda zs: min(random.choice(zs), zcap)
             if cones:
                 n_cones = len(cones)
                 cpan = sum(p[0] for p in pts) / len(pts)
                 ctilt = sum(p[1] for p in pts) / len(pts)
-                targets = [(cpan, ctilt, cfg["cone_centre_zoom"], "cones_centre")]
-                targets += [(p[0], p[1], cfg["cone_zoom"], "far_cone") for p in pts[:cfg["far_cones"]]]
+                park = (az1 + round(cpan * 10), el1 + round(ctilt * 10))
+                targets = [(cpan, ctilt, pick(cfg["cone_centre_zooms"]), "cones_centre")]
+                targets += [(p[0], p[1], pick(cfg["far_cone_zooms"]), "far_cone") for p in pts[:cfg["far_cones"]]]
+                rest = pts[cfg["far_cones"]:]
+                targets += [(p[0], p[1], pick(cfg["extra_cone_zooms"]), "cone")
+                            for p in random.sample(rest, min(cfg["extra_cones"], len(rest)))]
             for pan, tilt, zoom, step in targets:
                 if not running:
                     return
-                r = self.shot(az1 + round(pan * 10), el1 + round(tilt * 10), zoom, cfg,
+                daz, delv = self.nudge(zoom, cfg)
+                r = self.shot(az1 + round(pan * 10) + daz, el1 + round(tilt * 10) + delv, zoom, cfg,
                               {"step": step, "aim": how or "ptz"})
                 n += bool(r and r["saved"])
 
@@ -746,9 +785,8 @@ class Camera:
                     pan, tilt = self.frame_to_angles(r["vp"][0], r["vp"][1], 3, cfg)
                     az0, el0 = az0 + round(pan * 10), el0 + round(tilt * 10)
                     aimed, aim_by = True, "ptz"
-            # Long zoom from a moving car is a smear (night shutter); keep 12x/25x
-            # for when the car stands still — a TMA parked at a work zone.
-            moving = time.time() - self.motion[0] < 60 and self.motion[1] > cfg["moving_diff"]
+            if aimed and not park:
+                park = (az0, el0)
             for zoom, pans, tilts in cfg["sweep_plan"]:
                 if zoom > 3 and not aimed:
                     break
@@ -759,7 +797,8 @@ class Camera:
                     for pan in pans:
                         if not running:
                             return
-                        r = self.shot(az0 + round(pan * 10), el0 + round(tilt * 10), zoom, cfg,
+                        daz, delv = self.nudge(zoom, cfg)
+                        r = self.shot(az0 + round(pan * 10) + daz, el0 + round(tilt * 10) + delv, zoom, cfg,
                                       {"step": "road", "aimed": aimed, **({"aim": aim_by} if aimed else {})})
                         n += bool(r and r["saved"])
                         level_ok |= bool(r and not r["blank"])
@@ -775,8 +814,13 @@ class Camera:
             return
         finally:
             if restore:
-                self.ptz_goto(start["azimuth"], start["elevation"], start["absoluteZoom"])
-                self.expected_pos = self.ptz_settled() or start
+                if cfg["park_on_work_zone"] and park:
+                    # stay watching the diversion (cones, else the far road)
+                    self.ptz_goto(park[0], park[1], int(cfg["park_zoom"] * 10))
+                    self.expected_pos = self.ptz_settled() or start
+                else:
+                    self.ptz_goto(start["azimuth"], start["elevation"], start["absoluteZoom"])
+                    self.expected_pos = self.ptz_settled() or start
         found_road = aimed or n_cones > 0
         self.no_road_streak = 0 if found_road else self.no_road_streak + 1
         parts = ([f"aimed at the road ({aim_by} lens)"] if aimed else []) + \
@@ -787,9 +831,24 @@ class Camera:
         log.info("%s PTZ sweep: %d images (%s)", self.ip, n, ", ".join(parts) if parts else
                  f"no road or cones found — 1x/3x only, {self.no_road_streak} in a row")
 
+    def fixed_loop(self):
+        """Fixed lens on its own thread: it keeps shooting (and tracking the
+        road point and motion) while the zoom lens is busy with a sweep."""
+        next_fixed = 0.0
+        while running:
+            cfg = settings()
+            now = time.time()
+            if cfg["enabled"] and now >= next_fixed:
+                next_fixed = now + cfg["fixed_interval"]
+                try:
+                    self.fixed_tick(cfg)
+                except Exception as e:
+                    log.warning("%s fixed lens: %s", self.ip, e)
+            time.sleep(0.5)
+
     def run(self):
-        next_fixed = next_sweep = 0.0
-        bootstrapped = False
+        next_sweep = 0.0
+        bootstrapped = fixed_started = False
         while running:
             cfg = settings()
             if not cfg["enabled"]:
@@ -798,6 +857,9 @@ class Camera:
             if not self.detect_layout():
                 time.sleep(5)
                 continue
+            if not fixed_started:
+                fixed_started = True
+                threading.Thread(target=self.fixed_loop, daemon=True).start()
             if not bootstrapped and self.has_ptz and load_image_libs():
                 bootstrapped = True
                 self.bootstrap_prior(cfg)
@@ -805,10 +867,7 @@ class Camera:
             if now - self.clock_synced > 3600:
                 self.clock_synced = now
                 self.sync_clock()
-            if now >= next_fixed:
-                next_fixed = now + cfg["fixed_interval"]
-                self.fixed_tick(cfg)
-            if now - last_operator_ptz() < cfg["operator_backoff"]:
+            if now - last_operator_ptz(self.keys) < cfg["operator_backoff"]:
                 self.expected_pos = None   # operator moved it; start fresh later
             elif self.has_ptz and now >= next_sweep and now >= self.backoff_until:
                 self.sweep(cfg)
