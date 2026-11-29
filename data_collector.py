@@ -785,7 +785,11 @@ class Camera:
             # point, mapped onto the zoom lens. Fallback: the vanishing point
             # in the zoom lens's own 1x frame, refined at 3x.
             az0, el0 = az1, el1
-            road = (self.road_from_fixed(cfg) or self.road_prior()) if to_angles else None
+            # The stored road point assumes the usual straight road behind a
+            # parked TMA; while driving (side streets, turns) only a live,
+            # agreeing reading from the fixed lens is trusted — otherwise the
+            # long zooms end up on palm trees and walls.
+            road = (self.road_from_fixed(cfg) or (None if moving else self.road_prior())) if to_angles else None
             road = to_angles(*road) if road else None
             if tip:
                 # a work zone: the long zooms go to its far end — the start
