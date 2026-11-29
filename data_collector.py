@@ -733,29 +733,41 @@ class Camera:
             # work zone: zoom on the cones themselves (also on curved roads).
             # The fixed lens sees more of the road than the zoom lens at 1x,
             # so its cones are used when the two lenses' images match.
-            targets, pts = [], []
-            if cones:
-                pts = [self.frame_to_angles(b[0] + b[2] / 2, b[1] + b[3] / 2, 1, cfg) for b in cones]
+            # Work zone: a row of cones (real cones line up; the colour
+            # detector's false hits — flags, flowers, red gravel — don't).
+            # The zoom lens's own 1x frame first, else the fixed lens's cones
+            # inside the zoom lens's view (small ones at night).
+            targets, pts, tip = [], [], None
+            row = RG.cone_line(cones) if cones else None
+            if row:
+                cones = row[0]
+                conv = lambda x, y: self.frame_to_angles(x, y, 1, cfg)
             elif to_angles and fimg is not None:
-                # cones the fixed lens sees inside the zoom lens's view (the
-                # zoom lens's own detection missed them: small at night)
-                fc = [(b, to_angles(b[0] + b[2] / 2, b[1] + b[3] / 2)) for b in RG.cone_boxes(fimg)]
-                fc = [(b, a) for b, a in fc if a]
-                if len(fc) >= 3:
-                    cones, pts, how = [b for b, _ in fc], [a for _, a in fc], "fixed"
+                row = RG.cone_line([b for b in RG.cone_boxes(fimg) if to_angles(b[0] + b[2] / 2, b[1] + b[3] / 2)])
+                if row:
+                    cones, how = row[0], "fixed"
+                    conv = lambda x, y: to_angles(x, y, margin=0.3)
+            if row:
+                pts = [a for a in (conv(b[0] + b[2] / 2, b[1] + b[3] / 2) for b in cones) if a]
+                tip = conv(*row[1])      # the row extended: towards the start of the taper
+            else:
+                cones = []
             # Long zoom from a moving car is a smear (night shutter); keep 12x/25x
             # for when the car stands still — a TMA parked at a work zone.
             moving = time.time() - self.motion[0] < 60 and self.motion[1] > cfg["moving_diff"]
             zcap = cfg["max_zoom_moving"] if moving else 99
             pick = lambda zs: min(random.choice(zs), zcap)
-            if cones:
-                n_cones = len(cones)
+            if pts:
+                n_cones = len(pts)
                 cpan = sum(p[0] for p in pts) / len(pts)
                 ctilt = sum(p[1] for p in pts) / len(pts)
                 park = (az1 + round(cpan * 10), el1 + round(ctilt * 10))
                 targets = [(cpan, ctilt, pick(cfg["cone_centre_zooms"]), "cones_centre")]
-                targets += [(p[0], p[1], pick(cfg["far_cone_zooms"]), "far_cone") for p in pts[:cfg["far_cones"]]]
-                rest = pts[cfg["far_cones"]:]
+                far = pts[:cfg["far_cones"]]              # pts run far → near
+                if tip:
+                    far = [tip] + far[:-1]
+                targets += [(p[0], p[1], pick(cfg["far_cone_zooms"]), "far_cone") for p in far]
+                rest = [p for p in pts if p not in far]
                 targets += [(p[0], p[1], pick(cfg["extra_cone_zooms"]), "cone")
                             for p in random.sample(rest, min(cfg["extra_cones"], len(rest)))]
             for pan, tilt, zoom, step in targets:
@@ -772,7 +784,14 @@ class Camera:
             az0, el0 = az1, el1
             road = (self.road_from_fixed(cfg) or self.road_prior()) if to_angles else None
             road = to_angles(*road) if road else None
-            if road:
+            if tip:
+                # a work zone: the long zooms go to its far end — the start
+                # of the taper, where traffic meets the closure — not to the
+                # road's vanishing point (on a curve that is across the median)
+                pan, tilt = tip
+                az0, el0 = az1 + round(pan * 10), el1 + round(tilt * 10)
+                aimed, aim_by = True, "taper"
+            elif road:
                 pan, tilt = road
                 az0, el0 = az1 + round(pan * 10), el1 + round(tilt * 10)
                 aimed, aim_by = True, "fixed"

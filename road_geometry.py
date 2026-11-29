@@ -195,3 +195,55 @@ if __name__ == "__main__":
             cv2.line(out, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0) if ok else (0, 0, 255), 2)
         cv2.circle(out, (int(x * out.shape[1]), int(y * out.shape[0])), 14, (0, 255, 255), 3)
         cv2.imwrite(sys.argv[2], out)
+
+def _contiguous(idx, feet, boxes):
+    """The run of a cone row starting at its nearest cone: cones are about
+    evenly spaced, so the row ends at the first gap much wider than those
+    before it (a far flag or flower that happens to sit on the same line)."""
+    if len(idx) < 3:
+        return idx
+    order = sorted(idx, key=lambda k: -boxes[k][3])        # near (big) → far
+    run, gaps = [order[0]], []
+    for k in order[1:]:
+        g = float(np.hypot(*(feet[k] - feet[run[-1]])))
+        if gaps and g > max(0.06, 3 * sorted(gaps)[len(gaps) // 2]):
+            break
+        if not gaps and g > 0.25:
+            break
+        run.append(k)
+        gaps.append(g)
+    return run
+
+
+def cone_line(boxes, tol=0.012, extend=1.0):
+    """Real cones stand in a row; colour false hits (flags, flowers, red
+    gravel, reddish asphalt) are scattered. Fit a line through the cones'
+    feet (RANSAC over pairs), keep the boxes on it, and extend it past the
+    farthest of them towards the far end of the closure, whose cones are
+    too small to detect. Returns (inliers far→near, (x, y) far point) or
+    None when fewer than 3 boxes line up. Coordinates are 0..1."""
+    if len(boxes) < 3:
+        return None
+    feet = np.array([(b[0] + b[2] / 2, (b[1] + b[3]) * 9 / 16) for b in boxes])   # x, y in 16:9 units
+    best = []
+    for i in range(len(feet)):
+        for j in range(i + 1, len(feet)):
+            d = feet[j] - feet[i]
+            n = np.hypot(*d)
+            if n < 0.02:
+                continue
+            nrm = np.array([-d[1], d[0]]) / n
+            inl = [k for k in range(len(feet)) if abs((feet[k] - feet[i]) @ nrm) < tol]
+            inl = _contiguous(inl, feet, boxes)
+            # score by total box height, not count: specks (flowers, flags
+            # far off) can line up too, real cones near the car are big
+            if len(inl) >= 3 and sum(boxes[k][3] for k in inl) > sum(boxes[k][3] for k in best):
+                best = inl
+    if len(best) < 3:
+        return None
+    keep = sorted((boxes[k] for k in best), key=lambda b: b[3])          # far → near
+    far = np.array((keep[0][0] + keep[0][2] / 2, keep[0][1] + keep[0][3] / 2))
+    near = np.array((keep[-1][0] + keep[-1][2] / 2, keep[-1][1] + keep[-1][3] / 2))
+    tip = far + (far - near) * extend
+    tip = np.clip(tip, 0.02, 0.98)
+    return keep, (float(tip[0]), float(tip[1]))
