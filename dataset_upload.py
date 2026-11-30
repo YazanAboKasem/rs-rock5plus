@@ -33,7 +33,7 @@ import glob
 import hashlib
 import json
 import os
-import socket
+import getpass
 import struct
 import threading
 import time
@@ -115,7 +115,7 @@ class DatasetUploader(threading.Thread):
         self.log = log
         self.block_checks = list(block_checks)
         self.governor = governor
-        self.car = socket.gethostname()
+        self.car = getpass.getuser()  # q8bN — every car has the same hostname (radxa-dragon-q8b)
         self.session = requests.Session()
         self.session.headers["Authorization"] = f"Bearer {token}"
         self.state = self._load_state()
