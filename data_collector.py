@@ -147,6 +147,9 @@ DEFAULTS = {
     # a sharp cone on smooth asphalt with a blurred background can score 2,
     # hence the cone-colour exemption.
     "min_texture": 3.0,
+    # Zoom-lens patrols keep (and so upload) images only when a work zone — a
+    # row of cones — is found; otherwise the patrol stops after its 1x look.
+    "ptz_only_work_zone": True,
     # Work-zone shots when a line of cones is in the 1x frame (colour-based,
     # road_geometry.cone_boxes): one at cone_centre_zoom on the middle of the
     # cones, then cone_zoom on each of the farthest far_cones — the start of
@@ -556,6 +559,11 @@ class Camera:
     class OperatorTookOver(Exception):
         pass
 
+    class NoWorkZone(Exception):
+        pass
+
+    _held = None   # zoom-lens shots held back until the patrol knows there is a work zone
+
     def shot(self, az: int, el: int, zoom: float, cfg: dict, extra: dict | None = None) -> dict | None:
         """Move, settle, snapshot, save. Returns {"vp", "cones", "saved",
         "blank", "img"} or None. Frames with no detail (sky, a wall up close,
@@ -589,6 +597,9 @@ class Camera:
         if cones:
             meta["cone_boxes"] = [[round(v, 4) for v in b] for b in cones]
         meta.update(extra or {})
+        if self._held is not None:
+            self._held.append((jpeg, meta))
+            return {"vp": vp, "cones": cones, "saved": True, "blank": False, "img": img}
         return {"vp": vp, "cones": cones, "saved": self.save("ptz", jpeg, meta, cfg), "blank": False, "img": img}
 
     def fixed_to_ptz(self, ptz_img, cfg: dict, fimg=None):
@@ -717,6 +728,7 @@ class Camera:
         n, aimed, n_cones, restore, how, park, moving = 0, False, 0, True, "", None, False
         self.blank = 0
         self.sweep_started = time.time() - 1
+        self._held = [] if cfg["ptz_only_work_zone"] else None
         try:
             now = time.time()
             if load_image_libs() and self.fixed_channel and (
@@ -759,6 +771,12 @@ class Camera:
                 tip = conv(*row[1])      # the row extended: towards the start of the taper
             else:
                 cones = []
+            if self._held is not None:
+                if not pts:
+                    raise self.NoWorkZone()
+                held, self._held = self._held, None
+                for jpeg, meta in held:      # a work zone: keep the 1x look too
+                    self.save("ptz", jpeg, meta, cfg)
             # Long zoom from a moving car is a smear (night shutter); keep 12x/25x
             # for when the car stands still — a TMA parked at a work zone.
             moving = time.time() - self.motion[0] < 60 and self.motion[1] > cfg["moving_diff"]
@@ -852,6 +870,11 @@ class Camera:
                         level_ok |= bool(r and not r["blank"])
                 if not level_ok:
                     break        # nothing but blank frames: more zoom won't help
+        except self.NoWorkZone:
+            self.no_road_streak += 1
+            log.info("%s PTZ sweep: no work zone (no cone row) — nothing kept, %d in a row",
+                     self.ip, self.no_road_streak)
+            return
         except self.OperatorTookOver:
             # leave the PTZ where the operator is putting it
             restore = False
@@ -861,6 +884,7 @@ class Camera:
                      self.ip, n, cfg["operator_backoff"])
             return
         finally:
+            self._held = None
             if restore:
                 if cfg["park_on_work_zone"] and park:
                     # stay watching the diversion (cones, else the far road)
