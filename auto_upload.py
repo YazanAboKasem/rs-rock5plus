@@ -30,6 +30,7 @@ the site") plug in via AutoUploader.add_block_check(fn): fn() returns a
 reason string to pause, or None to allow uploading.
 """
 
+import hashlib
 import json
 import os
 import threading
@@ -49,6 +50,8 @@ FILE_SETTLE_SECONDS = 120          # unmodified this long → recording is finis
 RETRY_AFTER_FAILURE = 600          # seconds before retrying a file that failed
 NETWORK_BACKOFF = 60               # pause after a failure before trying the next file
 STATE_FILE = os.path.expanduser("~/.roadshield/uploaded_recordings.json")
+# The file being uploaded when the car last switched off — resumed first.
+IN_PROGRESS_FILE = os.path.expanduser("~/.roadshield/upload_in_progress.json")
 
 # MediaMTX reader types that mean a person is watching. rtspSession is only
 # counted when it comes from outside this device — local consumers (AI
@@ -69,6 +72,7 @@ class AutoUploader(threading.Thread):
         base = laravel_url.rstrip("/") + "/api/surveillance/recordings"
         self.chunk_url = base + "/upload-chunk"
         self.verify_url = base + "/verify"
+        self.status_url = base + "/upload-status"
         self.token = token
         self.server_id = server_id
         self.log = log
@@ -197,8 +201,34 @@ class AutoUploader(threading.Thread):
             for k in stale:
                 del self._uploaded[k]
             self._save_state()
+        # Finish the file an earlier run was in the middle of before anything
+        # newer, or its chunks wait on the server for days.
+        current = self._in_progress()
+        pending = [((-1,) + p[1:]) if p[3] == current else p for p in pending]
         pending.sort()
         return pending
+
+    @staticmethod
+    def _in_progress():
+        try:
+            with open(IN_PROGRESS_FILE) as f:
+                return json.load(f).get("rel")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _set_in_progress(rel):
+        try:
+            if rel is None:
+                os.remove(IN_PROGRESS_FILE)
+                return
+            os.makedirs(os.path.dirname(IN_PROGRESS_FILE), exist_ok=True)
+            tmp = IN_PROGRESS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"rel": rel, "since": time.time()}, f)
+            os.replace(tmp, IN_PROGRESS_FILE)
+        except OSError:
+            pass
 
     # ── Upload ─────────────────────────────────────────────────────────────
     def _verify(self, rel, size):
@@ -221,6 +251,27 @@ class AutoUploader(threading.Thread):
                 except OSError:
                     pass
 
+    @staticmethod
+    def _file_sha256(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    def _server_chunks(self, rel, total_chunks, file_sha, size):
+        """{index: sha256} of the chunks the server already holds for this
+        exact file version; {} if none or the server predates upload-status."""
+        try:
+            r = self._session.post(self.status_url, timeout=60, json={
+                "jetson_name": self.server_id, "relative_path": rel, "total_chunks": total_chunks,
+                "file_sha256": file_sha, "file_size": size})
+            if r.status_code == 200:
+                return {int(k): v for k, v in (r.json().get("received") or {}).items()}
+        except Exception as e:
+            self.log.warning(f"[auto-upload] upload-status failed for {rel}: {e} — sending every chunk")
+        return {}
+
     def _upload_file(self, path, rel, size):
         verified, server_size = self._verify(rel, size)
         if verified:
@@ -229,33 +280,54 @@ class AutoUploader(threading.Thread):
         # upload) must be overwritten, or chunk 0 just reports "skipped".
         overwrite = "1" if server_size is not None else "0"
         total_chunks = max(1, (size + CHUNK_SIZE - 1) // CHUNK_SIZE)
+        file_sha = self._file_sha256(path)
+        # Resume: chunks the server already holds (same bytes) are not sent again.
+        have = self._server_chunks(rel, total_chunks, file_sha, size)
+        if have:
+            self.log.info(f"[auto-upload] {rel}: resuming — {len(have)}/{total_chunks} chunks already on server")
+        self._set_in_progress(rel)
+        sent_bytes, sent_any = 0, False
         t0 = time.time()
         with open(path, "rb") as f:
             for idx in range(total_chunks):
-                self._wait_until_clear(abort_on_manual=True)  # pause here while someone watches live
                 data = f.read(CHUNK_SIZE)
+                chunk_sha = hashlib.sha256(data).hexdigest()
+                # The last chunk is always sent when nothing else was: it is
+                # what triggers the merge on the server.
+                if have.get(idx) == chunk_sha and (sent_any or idx < total_chunks - 1):
+                    continue
+                self._wait_until_clear(abort_on_manual=True)  # pause here while someone watches live
                 for attempt in range(3):
                     try:
                         r = self._session.post(self.chunk_url, timeout=120, files={
                             "file": (f"chunk_{idx}", data, "application/octet-stream")}, data={
                             "jetson_name": self.server_id, "relative_path": rel,
                             "chunk_index": str(idx), "total_chunks": str(total_chunks),
-                            "overwrite": overwrite})
-                        body = r.json() if r.status_code == 200 else {}
+                            "overwrite": overwrite, "chunk_sha256": chunk_sha,
+                            "file_sha256": file_sha, "file_size": str(size)})
+                        body = r.json() if r.status_code in (200, 409, 422) else {}
                         if body.get("success"):
                             break
                         err = body.get("error") or f"HTTP {r.status_code}: {r.text[:200]}"
+                        if r.status_code == 409:  # merged file didn't match: server dropped it, start over
+                            raise RuntimeError(err)
+                    except RuntimeError:
+                        raise
                     except Exception as e:
                         err = str(e)
                     time.sleep(2)
                 else:
                     raise RuntimeError(f"chunk {idx}/{total_chunks} failed: {err}")
+                sent_any = True
+                sent_bytes += len(data)
                 if idx == 0 and body.get("status") == "skipped":
                     break
         if not self._verify(rel, size)[0]:
             raise RuntimeError("server verification failed after upload (missing or size mismatch)")
-        mbps = size * 8 / 1e6 / max(time.time() - t0, 0.001)
-        return f"uploaded {size / 1e6:.1f}MB at {mbps:.1f}Mbps"
+        self._set_in_progress(None)
+        mbps = sent_bytes * 8 / 1e6 / max(time.time() - t0, 0.001)
+        saved = f", {(size - sent_bytes) / 1e6:.1f}MB already there" if sent_bytes < size else ""
+        return f"uploaded {size / 1e6:.1f}MB (sent {sent_bytes / 1e6:.1f}MB at {mbps:.1f}Mbps{saved})"
 
     def run(self):
         cleanup_stale_temp_files()
