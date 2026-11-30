@@ -180,7 +180,7 @@ DEFAULTS = {
     # home_scan_step° steps and matching each frame against the fixed lens.
     "home_scan_step": 30,
     "home_scan_elevation": 5,     # ° below level for the search
-    "home_retry": 1800,           # s before searching again after a failed search (night)
+    "home_retry": 300,            # s before searching again after a failed search (night)
     "home_recheck_misses": 6,     # sweeps in a row with no lens match at home → search again
     "home_recheck_every": 21600,  #   but at most this often (s)
     "reaim_deg": 8,               # road point this far (tilt; 2x for pan) from the 1x centre → look again from there
