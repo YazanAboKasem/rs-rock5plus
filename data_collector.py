@@ -189,6 +189,11 @@ DEFAULTS = {
     "reaim_deg": 8,               # road point this far (tilt; 2x for pan) from the 1x centre → look again from there
     "home_on_start": True,        # search the home afresh every start (the saved one is only a fallback)
     "home_below_road": 5,         # ° the home looks below the road's far end (horizon in the upper third)
+    # TandemVu cameras carry a factory calibration between the two lenses:
+    # Position3D on the fixed lens's channel (2) with a point of its image
+    # turns the zoom lens onto that point. Seconds, works at night, no image
+    # matching; the 30° scan + SIFT is only the fallback.
+    "home_linkage": True,
     "min_free_gb": 50,            # stop writing below this much free disk
     "max_per_day": 15000,         # per camera per lens
 }
@@ -670,7 +675,91 @@ class Camera:
         img = decode(jpeg) if jpeg else None
         return self.fixed_to_ptz(img, cfg)[0] if img is not None else None
 
+    def link_aim(self, u: float, v: float, flip_y: bool = True) -> bool:
+        """Point the zoom lens at (u, v) of the fixed lens's frame (0–1) with
+        the camera's own lens linkage (Position3D on PTZ channel 2). On the
+        cars' cameras (ImageFlip on) its y axis runs bottom→top: tested on
+        q8b8 .165/.166, the error was 1–4° flipped and 14–18° not."""
+        x = max(0, min(255, round(u * 255)))
+        y = max(0, min(255, round((1 - v if flip_y else v) * 255)))
+        xml = (f'<?xml version="1.0" encoding="UTF-8"?><Position3D><StartPoint><positionX>{x}</positionX>'
+               f'<positionY>{y}</positionY></StartPoint><EndPoint><positionX>{x}</positionX>'
+               f'<positionY>{y}</positionY></EndPoint></Position3D>')
+        try:
+            r = requests.put(f"http://{self.ip}/ISAPI/PTZCtrl/channels/2/position3D", data=xml.encode(),
+                             headers={"Content-Type": "application/xml"}, auth=self.auth, timeout=TIMEOUT)
+            if r.status_code == 200:
+                return True
+            log.info("%s lens linkage not available (HTTP %s)", self.ip, r.status_code)
+        except requests.RequestException as e:
+            log.debug("%s lens linkage failed: %s", self.ip, e)
+        return False
+
+    link_flip_y = True
+
+    def _link_try(self, target, flip_y: bool, cfg: dict):
+        """Linkage aim → (az, el, offset (pan°, tilt°) of the target from the
+        1x centre by image matching or None, inliers); None if refused."""
+        if last_operator_ptz(self.keys) >= self.sweep_started:
+            raise self.OperatorTookOver()
+        if not self.link_aim(*target, flip_y=flip_y):
+            return None
+        pos = self.ptz_settled(timeout=12)
+        if not pos:
+            return None
+        off = None
+        if load_image_libs():
+            time.sleep(1.5)                       # autofocus
+            jpeg = self.snapshot(PTZ_CHANNEL)
+            img = decode(jpeg) if jpeg else None
+            f = self.fixed_to_ptz(img, cfg)[0] if img is not None else None
+            off = f(*target, margin=0.6) if f else None
+        return pos["azimuth"], pos["elevation"], off, self.match_inliers
+
+    def find_home_linked(self, start: dict, cfg: dict) -> bool:
+        """Home from the camera's factory lens linkage: aim at the road point
+        of the fixed lens, then (when the two lenses' images match) refine
+        with SIFT. Raises OperatorTookOver."""
+        target = self.road_from_fixed(cfg) or self.road_prior() or (0.5, 0.4)
+        r = self._link_try(target, self.link_flip_y, cfg)
+        if not r:
+            return False
+        if r[2] and abs(r[2][1]) > 8:
+            # far off vertically: this camera may not be mounted flipped
+            r2 = self._link_try(target, not self.link_flip_y, cfg)
+            if r2 and r2[2] and abs(r2[2][1]) < abs(r[2][1]):
+                self.link_flip_y = not self.link_flip_y
+                log.info("%s lens linkage: y axis not flipped on this camera", self.ip)
+                r = r2
+        az, el, off, n = r
+        how = "camera lens linkage"
+        if off:
+            pan, tilt = off
+            how += f" + image match ({n} points, off by {pan:+.1f}°/{tilt:+.1f}°"
+            if max(abs(pan), abs(tilt)) <= 10:
+                az, el = (az + round(pan * 10)) % 3600, el + round(tilt * 10)
+                how += ", corrected)"
+            else:
+                how += ", not trusted)"
+        el += round(cfg["home_below_road"] * 10)   # road's far end in the upper part of the view
+        self.ptz_goto(az, el, 10)
+        self.ptz_settled(timeout=12)
+        self._save_home(az, el, n)
+        self.home_fresh = True
+        self.home_misses = 0
+        log.info("%s PTZ home set by %s: azimuth %.1f°, elevation %.1f° (road point %.2f,%.2f; was left at %.1f°)",
+                 self.ip, how, az / 10, el / 10, target[0], target[1], start["azimuth"] / 10)
+        return True
+
     def find_home(self, start: dict, cfg: dict) -> bool:
+        self.home_tried = time.time()
+        if cfg["home_linkage"] and self.fixed_channel == FIXED_CHANNEL and self.find_home_linked(start, cfg):
+            return True
+        if not load_image_libs():
+            return False
+        return self.find_home_scan(start, cfg)
+
+    def find_home_scan(self, start: dict, cfg: dict) -> bool:
         """Turn the zoom lens until its 1x view overlaps the fixed lens's,
         then centre it on the road point the fixed lens sees (or the middle
         of the fixed view). Takes about a minute; raises OperatorTookOver."""
@@ -731,7 +820,7 @@ class Camera:
         self._held = [] if cfg["ptz_only_work_zone"] else None
         try:
             now = time.time()
-            if load_image_libs() and self.fixed_channel and (
+            if self.fixed_channel and (
                     ((not self.home or (cfg["home_on_start"] and not self.home_fresh))
                      and (not self.home_tried or now - self.home_tried >= cfg["home_retry"])) or
                     (self.home and self.home_misses >= cfg["home_recheck_misses"]
