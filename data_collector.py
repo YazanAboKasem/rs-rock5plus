@@ -184,6 +184,7 @@ DEFAULTS = {
     "home_recheck_misses": 6,     # sweeps in a row with no lens match at home → search again
     "home_recheck_every": 21600,  #   but at most this often (s)
     "reaim_deg": 8,               # road point this far (tilt; 2x for pan) from the 1x centre → look again from there
+    "home_on_start": True,        # search the home afresh every start (the saved one is only a fallback)
     "home_below_road": 5,         # ° the home looks below the road's far end (horizon in the upper third)
     "min_free_gb": 50,            # stop writing below this much free disk
     "max_per_day": 15000,         # per camera per lens
@@ -290,6 +291,7 @@ class Camera:
         self.home_file = os.path.join(os.path.dirname(SETTINGS_JSON), f"ptz_home_{self.name}.json")
         self.home = self._load_home()
         self.home_tried = 0.0
+        self.home_fresh = False     # found by a search since this start
         self.home_misses = 0
         self.match_inliers = 0
         self.prior_pts = self._load_prior()
@@ -696,6 +698,7 @@ class Camera:
                 break
             to_angles, n = nxt, self.match_inliers
         self._save_home(az, el, n)
+        self.home_fresh = True
         self.home_misses = 0
         log.info("%s PTZ home found: azimuth %.1f°, elevation %.1f° (%d matching points; was left at %.1f°)",
                  self.ip, az / 10, el / 10, n, start["azimuth"] / 10)
@@ -717,7 +720,8 @@ class Camera:
         try:
             now = time.time()
             if load_image_libs() and self.fixed_channel and (
-                    (not self.home and now - self.home_tried >= cfg["home_retry"]) or
+                    ((not self.home or (cfg["home_on_start"] and not self.home_fresh))
+                     and (not self.home_tried or now - self.home_tried >= cfg["home_retry"])) or
                     (self.home and self.home_misses >= cfg["home_recheck_misses"]
                      and now - self.home_tried >= cfg["home_recheck_every"])):
                 self.find_home(start, cfg)
