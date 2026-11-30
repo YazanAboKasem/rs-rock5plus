@@ -14,10 +14,10 @@ keeping the uplink free for live viewing:
   * File names/paths are uploaded unchanged (same relative_path as the
     manual sync), so the server-side layout stays date-based. Content is
     remuxed to a regular MP4 first (lossless, see mp4_remux.py).
-  * Pauses between chunks the moment anyone is watching a live stream
-    (HLS / WebRTC viewer, or an RTSP reader from outside this device), and
-    resumes the same file automatically once nobody has been watching for
-    RESUME_GRACE seconds.
+  * Live streaming has priority: while anyone watches a live stream the
+    upload keeps going but is paced by bandwidth.Governor to whatever the
+    link has left (it backs off as soon as the uplink queue grows). Without
+    a governor (old behaviour) it pauses while anyone watches.
   * Steps aside completely while a manual dashboard sync is running.
   * The recording currently being written is skipped until it is finished.
   * Local files are NOT deleted — recording-cleanup.py still handles disk
@@ -66,7 +66,7 @@ class _Abort(Exception):
 
 class AutoUploader(threading.Thread):
     def __init__(self, recordings_dir, laravel_url, token, server_id, log,
-                 is_manual_sync_running=lambda: False):
+                 is_manual_sync_running=lambda: False, governor=None):
         super().__init__(daemon=True, name="auto-upload")
         self.recordings_dir = recordings_dir
         base = laravel_url.rstrip("/") + "/api/surveillance/recordings"
@@ -77,7 +77,10 @@ class AutoUploader(threading.Thread):
         self.server_id = server_id
         self.log = log
         self.is_manual_sync_running = is_manual_sync_running
-        self._block_checks = [self._manual_sync_check, self._live_viewer_check]
+        self.governor = governor
+        # With a governor, live viewers only slow the upload down (stream first,
+        # upload gets the rest); without one, they pause it.
+        self._block_checks = [self._manual_sync_check] + ([] if governor else [self._live_viewer_check])
         self._uploaded = self._load_state()
         self._failed_until = {}  # rel_path -> retry-after timestamp
         self._last_block_reason = None
@@ -299,12 +302,18 @@ class AutoUploader(threading.Thread):
                 self._wait_until_clear(abort_on_manual=True)  # pause here while someone watches live
                 for attempt in range(3):
                     try:
-                        r = self._session.post(self.chunk_url, timeout=120, files={
-                            "file": (f"chunk_{idx}", data, "application/octet-stream")}, data={
+                        fields = {
                             "jetson_name": self.server_id, "relative_path": rel,
                             "chunk_index": str(idx), "total_chunks": str(total_chunks),
                             "overwrite": overwrite, "chunk_sha256": chunk_sha,
-                            "file_sha256": file_sha, "file_size": str(size)})
+                            "file_sha256": file_sha, "file_size": str(size)}
+                        if self.governor:  # paced: the live stream keeps its bandwidth
+                            body, headers = self.governor.multipart(
+                                fields, "file", f"chunk_{idx}", data, "application/octet-stream")
+                            r = self._session.post(self.chunk_url, timeout=120, data=body, headers=headers)
+                        else:
+                            r = self._session.post(self.chunk_url, timeout=120, files={
+                                "file": (f"chunk_{idx}", data, "application/octet-stream")}, data=fields)
                         body = r.json() if r.status_code in (200, 409, 422) else {}
                         if body.get("success"):
                             break

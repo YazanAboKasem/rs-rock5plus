@@ -1514,10 +1514,18 @@ def main():
     # Upload recordings in the background whenever nobody is watching live.
     if AUTO_UPLOAD:
         from auto_upload import AutoUploader
+        # Live streaming first; both uploads share what the link has left.
+        try:
+            from bandwidth import Governor
+            _gov = Governor(LARAVEL_URL, log)
+        except Exception as e:
+            _gov = None
+            log.error(f"bandwidth governor not started ({e}) — uploads pause during live viewing")
         _uploader = AutoUploader(
             recordings_dir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings"),
             laravel_url=LARAVEL_URL, token=SURVEILLANCE_TOKEN, server_id=SERVER_ID, log=log,
             is_manual_sync_running=lambda: _sync_thread is not None and _sync_thread.is_alive(),
+            governor=_gov,
         )
         _uploader.start()
         # Training images from data_collector.py → server → QNAP (AI-Dataset/),
@@ -1525,7 +1533,8 @@ def main():
         try:
             from dataset_upload import DatasetUploader
             DatasetUploader(laravel_url=LARAVEL_URL, token=SURVEILLANCE_TOKEN, server_id=SERVER_ID,
-                            log=log, block_checks=[_uploader._live_viewer_check]).start()
+                            log=log, governor=_gov,
+                            block_checks=[] if _gov else [_uploader._live_viewer_check]).start()
         except Exception as e:
             log.error(f"dataset upload not started: {e}")
 

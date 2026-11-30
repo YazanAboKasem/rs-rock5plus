@@ -22,8 +22,9 @@ Every image also carries its metadata inside the file:
 
 Progress is a byte offset per index.jsonl in
 ~/.roadshield/dataset_uploaded.json, so nothing is sent twice across
-restarts; the newest day goes first. Pauses while anyone watches a live
-stream (same check as the recordings upload). Local images are not deleted.
+restarts; the newest day goes first. Live streaming has priority: while
+anyone watches, uploads are paced by bandwidth.Governor to the bandwidth
+the stream leaves free (shared with the recordings upload). Local images are not deleted.
 Turn off per car with {"dataset_upload": false} in ~/.roadshield/collector.json.
 """
 
@@ -107,12 +108,13 @@ def tag_jpeg(jpeg: bytes, taken: dt.datetime, description: str, comment: dict) -
 
 # ── uploader ───────────────────────────────────────────────────────────────
 class DatasetUploader(threading.Thread):
-    def __init__(self, laravel_url, token, server_id, log, block_checks=()):
+    def __init__(self, laravel_url, token, server_id, log, block_checks=(), governor=None):
         super().__init__(daemon=True, name="dataset-upload")
         self.url = laravel_url.rstrip("/") + "/api/surveillance/recordings/upload"
         self.server_id = server_id
         self.log = log
         self.block_checks = list(block_checks)
+        self.governor = governor
         self.car = socket.gethostname()
         self.session = requests.Session()
         self.session.headers["Authorization"] = f"Bearer {token}"
@@ -190,10 +192,14 @@ class DatasetUploader(threading.Thread):
         meta = dict(rec, car=self.car, lens_name=lens, time=taken.isoformat(timespec="milliseconds"))
         desc = f"{self.car} camera {rec.get('camera_ip')} {lens} lens {taken.isoformat(timespec='seconds')}"
         body = tag_jpeg(jpeg, taken, desc, meta)
-        r = self.session.post(self.url, timeout=60, files={"file": (name, body, "image/jpeg")}, data={
-            "jetson_name": self.server_id,
-            "relative_path": f"{REMOTE_DIR}/{taken.strftime('%Y-%m-%d')}/{name}",
-            "file_sha256": hashlib.sha256(body).hexdigest()})
+        fields = {"jetson_name": self.server_id,
+                  "relative_path": f"{REMOTE_DIR}/{taken.strftime('%Y-%m-%d')}/{name}",
+                  "file_sha256": hashlib.sha256(body).hexdigest()}
+        if self.governor:  # paced while someone watches live
+            payload, headers = self.governor.multipart(fields, "file", name, body, "image/jpeg")
+            r = self.session.post(self.url, timeout=60, data=payload, headers=headers)
+        else:
+            r = self.session.post(self.url, timeout=60, files={"file": (name, body, "image/jpeg")}, data=fields)
         if r.status_code == 507:
             return "disk"
         js = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
