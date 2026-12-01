@@ -50,6 +50,39 @@ FILE_SETTLE_SECONDS = 120          # unmodified this long → recording is finis
 RETRY_AFTER_FAILURE = 600          # seconds before retrying a file that failed
 NETWORK_BACKOFF = 60               # pause after a failure before trying the next file
 STATE_FILE = os.path.expanduser("~/.roadshield/uploaded_recordings.json")
+# Recordings of the TandemVu zoom lens at full resolution (channel 101 of a
+# camera that also has a fixed lens on 201) are kept on the car, not uploaded
+# (user decision 2026-12-01: they were the bulk of the LTE/QNAP traffic).
+# Its _sub stream is still uploaded. Turn back on with
+# {"upload_zoom_main": true} in ~/.roadshield/collector.json.
+SETTINGS_FILE = os.path.expanduser("~/.roadshield/collector.json")
+MEDIAMTX_YML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mediamtx.yml")
+
+
+def zoom_main_dirs():
+    """Recording folders (= MediaMTX path names) that hold the zoom lens at
+    full resolution: source .../Channels/101 on an IP that also serves 201."""
+    try:
+        with open(SETTINGS_FILE) as f:
+            if json.load(f).get("upload_zoom_main"):
+                return set()
+    except Exception:
+        pass
+    paths, by_ip = {}, {}
+    name = None
+    try:
+        for line in open(MEDIAMTX_YML):
+            if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                name = line.strip()[:-1]
+            elif name and "source:" in line and "/Channels/" in line:
+                src = line.split("source:", 1)[1].strip()
+                ip = src.split("@")[-1].split("/")[0].split(":")[0]
+                ch = src.rsplit("/Channels/", 1)[1].strip().strip("'\"")
+                paths[name] = (ip, ch)
+                by_ip.setdefault(ip, set()).add(ch)
+    except Exception:
+        return set()
+    return {n for n, (ip, ch) in paths.items() if ch == "101" and "201" in by_ip.get(ip, set())}
 # The file being uploaded when the car last switched off — resumed first.
 IN_PROGRESS_FILE = os.path.expanduser("~/.roadshield/upload_in_progress.json")
 
@@ -181,6 +214,12 @@ class AutoUploader(threading.Thread):
     def _pending(self):
         now = time.time()
         pending, existing = [], set()
+        skip = zoom_main_dirs()
+        if skip != getattr(self, "_skip_logged", None):
+            self._skip_logged = skip
+            if skip:
+                self.log.info(f"[auto-upload] zoom lens full-resolution recordings stay on the car, not uploaded: "
+                              f"{', '.join(sorted(skip))} (upload_zoom_main=false)")
         for root, _dirs, files in os.walk(self.recordings_dir):
             for name in files:
                 if not name.endswith(".mp4") or ".sync1080p." in name:
@@ -188,6 +227,8 @@ class AutoUploader(threading.Thread):
                 path = os.path.join(root, name)
                 rel = os.path.relpath(path, self.recordings_dir).replace(os.sep, "/")
                 existing.add(rel)
+                if rel.split("/")[0] in skip:
+                    continue
                 try:
                     st = os.stat(path)
                 except FileNotFoundError:
