@@ -196,7 +196,7 @@ class DatasetUploader(threading.Thread):
                   "relative_path": f"{REMOTE_DIR}/{taken.strftime('%Y-%m-%d')}/{name}",
                   "file_sha256": hashlib.sha256(body).hexdigest()}
         if self.governor:  # paced while someone watches live
-            payload, headers = self.governor.multipart(fields, "file", name, body, "image/jpeg")
+            payload, headers = self.governor.multipart(fields, "file", name, body, "image/jpeg", kind="images")
             r = self.session.post(self.url, timeout=60, data=payload, headers=headers)
         else:
             r = self.session.post(self.url, timeout=60, files={"file": (name, body, "image/jpeg")}, data=fields)

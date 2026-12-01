@@ -309,7 +309,7 @@ class AutoUploader(threading.Thread):
                             "file_sha256": file_sha, "file_size": str(size)}
                         if self.governor:  # paced: the live stream keeps its bandwidth
                             body, headers = self.governor.multipart(
-                                fields, "file", f"chunk_{idx}", data, "application/octet-stream")
+                                fields, "file", f"chunk_{idx}", data, "application/octet-stream", kind="video")
                             r = self._session.post(self.chunk_url, timeout=120, data=body, headers=headers)
                         else:
                             r = self._session.post(self.chunk_url, timeout=120, files={
