@@ -106,6 +106,8 @@ class AutoUploader(threading.Thread):
         self.chunk_url = base + "/upload-chunk"
         self.verify_url = base + "/verify"
         self.status_url = base + "/upload-status"
+        self.partials_url = base + "/upload-partials"
+        self._partials_cache = (0.0, {})
         self.token = token
         self.server_id = server_id
         self.log = log
@@ -247,10 +249,42 @@ class AutoUploader(threading.Thread):
             self._save_state()
         # Finish the file an earlier run was in the middle of before anything
         # newer, or its chunks wait on the server for days.
+        # Highest priority: the file this run was in the middle of, then every
+        # other file the server already holds chunks of (most complete first),
+        # so started uploads are finished instead of piling up on the server.
         current = self._in_progress()
-        pending = [((-1,) + p[1:]) if p[3] == current else p for p in pending]
-        pending.sort()
-        return pending
+        partials = self._server_partials()
+        out = []
+        for p in pending:
+            if p[3] == current:
+                p = (-1e9,) + p[1:]
+            else:
+                part = partials.get(hashlib.md5(p[3].encode()).hexdigest())
+                if part:
+                    done = part.get("received", 0) / max(1, part.get("total") or 1)
+                    p = (-1 - done,) + p[1:]
+            out.append(p)
+        out.sort()
+        n_part = sum(1 for p in out if p[0] < 0)
+        if n_part and n_part != getattr(self, "_partials_logged", None):
+            self.log.info(f"[auto-upload] finishing {n_part} partly uploaded file(s) first")
+        self._partials_logged = n_part
+        return out
+
+    def _server_partials(self):
+        """{md5(rel): {received, total, idle_h}} of files the server holds chunks of
+        for this car (refreshed every 5 min; {} if the server predates it)."""
+        ts, data = self._partials_cache
+        if time.time() - ts < 300:
+            return data
+        try:
+            r = self._session.post(self.partials_url, timeout=30, json={"jetson_name": self.server_id},
+                                   headers={"Accept": "application/json"})
+            data = r.json().get("partials") or {} if r.status_code == 200 else {}
+        except Exception:
+            data = {}
+        self._partials_cache = (time.time(), data)
+        return data
 
     @staticmethod
     def _in_progress():
