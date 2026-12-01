@@ -350,6 +350,11 @@ def handle_restart_service(command: dict) -> None:
     up. No sudo needed since everything runs as this user."""
     report_command_result(command["id"], "completed", "Restarting surveillance service")
     log.info(f"Command #{command['id']}: restarting surveillance service")
+    try:
+        import events
+        events.stop_reason(f"Restart Service from the dashboard (device-agent command #{command['id']})")
+    except Exception:
+        pass
     _cleanup_terminal_sessions()
     os.kill(os.getppid(), signal.SIGTERM)
 

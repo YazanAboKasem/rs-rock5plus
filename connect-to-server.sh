@@ -21,6 +21,7 @@ if [[ -z "${RS_UPDATED:-}" && -x "$SCRIPT_DIR/self-update.sh" ]]; then
     UPDATE_RC=0
     "$SCRIPT_DIR/self-update.sh" || UPDATE_RC=$?
     if [[ $UPDATE_RC -eq 10 ]]; then
+        python3 "$SCRIPT_DIR/events.py" log SERVICE "code updated to $(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) by self-update" 2>/dev/null || true
         export RS_UPDATED=1
         exec "$SCRIPT_DIR/connect-to-server.sh" "$@"
     fi
@@ -38,6 +39,15 @@ SURVEILLANCE_TOKEN="b8e2ed9ae5def597e6a59f2801fca19fa758ab1a0cd3e9900b708b3aa357
 # any number of other devices: each one gets its own unique id automatically,
 # so nothing collides. See device_identity.py.
 SERVER_ID="$(python3 "$SCRIPT_DIR/device_identity.py")"
+
+# ─── Event log: ~/.roadshield/events.log (power, cameras, internet, dashboard,
+# live streams, service stop + reason). See events.py.
+EVENTS_PID=""
+ev() { python3 "$SCRIPT_DIR/events.py" "$@" 2>/dev/null || true; }
+if [[ -f "$SCRIPT_DIR/events.py" ]]; then
+    python3 "$SCRIPT_DIR/events.py" monitor > /tmp/events-monitor.log 2>&1 &
+    EVENTS_PID=$!
+fi
 
 HLS_PORT=8888
 MEDIAMTX_BIN="./mediamtx"
@@ -120,6 +130,10 @@ cleanup() {
     [[ -n "$CAMERA_CTRL_PID" ]] && kill "$CAMERA_CTRL_PID" 2>/dev/null && log "camera-control.py متوقف."
     [[ -n "$TUNNEL_PID"      ]] && kill "$TUNNEL_PID"      2>/dev/null && log "Cloudflare Tunnel متوقف."
     [[ -n "$MEDIAMTX_PID"   ]] && kill "$MEDIAMTX_PID"   2>/dev/null && log "MediaMTX متوقف."
+    if [[ -n "$EVENTS_PID" ]]; then   # last, so it can log why we stopped
+        kill "$EVENTS_PID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$EVENTS_PID" 2>/dev/null || break; sleep 0.5; done
+    fi
     log "تم الإيقاف بنجاح."
     exit "$exit_code"
 }
@@ -196,7 +210,8 @@ sleep 2
 
 if ! kill -0 "$MEDIAMTX_PID" 2>/dev/null; then
     err "MediaMTX فشل. راجع mediamtx.yml"
-    exit 1
+    ev reason "MediaMTX failed to start (check mediamtx.yml)"
+    cleanup 1
 fi
 log "MediaMTX يعمل (PID: $MEDIAMTX_PID)"
 
@@ -327,6 +342,7 @@ if [[ -z "$TUNNEL_URL" ]]; then
     err "❌ تعذّر استلام URL تلقائياً (ربما بسبب انقطاع الإنترنت أو DNS)."
     err "تحقق من: $TUNNEL_LOG"
     err "سيتم إيقاف السكريبت لتتمكن خدمة systemd من إعادة المحاولة لاحقاً..."
+    ev reason "no Cloudflare tunnel URL (internet or DNS down?) — systemd retries"
     cleanup 1
 else
     # ─── 3. Register URL with Laravel API ─────────────────────────────────────
@@ -351,4 +367,5 @@ echo ""
 # Wait for either process to exit
 wait -n "$MEDIAMTX_PID" "$TUNNEL_PID" || true
 warn "أحد البرامج الأساسية توقف عن العمل (MediaMTX أو Cloudflare). جاري إعادة التشغيل..."
+kill -0 "$MEDIAMTX_PID" 2>/dev/null && ev reason "Cloudflare tunnel exited — restarting the service" || ev reason "MediaMTX exited — restarting the service"
 cleanup 1

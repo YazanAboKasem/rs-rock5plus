@@ -1366,6 +1366,11 @@ def on_message(ws, message):
             time.sleep(2)
             import os
             log.warning("⚠️ Reboot command received from server! Initiating system reboot...")
+            try:
+                import events
+                events.stop_reason("Reboot command from the dashboard")
+            except Exception:
+                pass
             # -n: fail instead of waiting for a password nobody can type.
             # Needs the rule from setup-sudo-restart.sh.
             if os.system("sudo -n /usr/sbin/reboot") != 0:
@@ -1377,6 +1382,11 @@ def on_message(ws, message):
         def do_restart_service():
             time.sleep(1)
             log.warning("⚠️ Restart Service command received from server! Restarting via systemd (no reboot)...")
+            try:
+                import events
+                events.stop_reason("Restart Service from the dashboard (websocket)")
+            except Exception:
+                pass
             # The stack runs under systemd (roadshield-surveillance.service).
             # Manually pkill-ing the processes and relaunching connect-to-server.sh
             # ourselves doesn't work: killing the unit's main process makes
@@ -1424,10 +1434,23 @@ def _agent_health() -> dict:
     return h
 
 
+_ws_since = None
+
+
+def _event(kind, text):
+    try:
+        import events
+        events.log(kind, text)
+    except Exception:
+        pass
+
+
 def on_open(ws):
-    global ws_connected, _current_ws
+    global ws_connected, _current_ws, _ws_since
     ws_connected = True
     _current_ws = ws
+    _ws_since = time.time()
+    _event("DASHBOARD", "connected (websocket)")
     log.info("[WS] WebSocket Handshake Successful! Connected to Laravel.")
     
     # Send login hello frame. Sends both 'server_id' (current field name)
@@ -1452,8 +1475,11 @@ def on_open(ws):
 
 
 def on_close(ws, close_status_code, close_msg):
-    global ws_connected
+    global ws_connected, _ws_since
     ws_connected = False
+    if _ws_since:
+        _event("DASHBOARD", f"disconnected after {int(time.time() - _ws_since)}s (code {close_status_code}{', ' + str(close_msg) if close_msg else ''})")
+        _ws_since = None
     log.warning(f"[WS] WebSocket Disconnected. Code={close_status_code}, Msg={close_msg}")
 
 
