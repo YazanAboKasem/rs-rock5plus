@@ -113,8 +113,30 @@ def sanitize_path_key(raw_key: str) -> str:
     return key
 
 
+# The zoom lens at full resolution is not auto-uploaded (auto_upload.py keeps
+# it on the car); it is fetched by hand from the dashboard (Recordings → Sync,
+# source "main") when needed. 15-minute files make that request small and
+# precise instead of a ~2.6 GB hour.
+ZOOM_MAIN_SEGMENT = "15m"
+
+
+def _channel(url: str) -> str:
+    m = re.search(r"/Channels/(\d+)", url or "")
+    return m.group(1) if m else ""
+
+
+def zoom_main_keys(cameras: list) -> set:
+    """camera_keys whose main stream is the zoom lens of a dual-lens camera:
+    channel 101 on an IP that also serves the fixed lens on 201."""
+    dual = {c.get("ip") for c in cameras
+            if "201" in (_channel(rtsp_source(c, sub=False)), _channel(rtsp_source(c, sub=True)))}
+    return {c["camera_key"] for c in cameras
+            if _channel(rtsp_source(c, sub=False)) == "101" and c.get("ip") in dual}
+
+
 def build_paths_block(cameras: list) -> str:
     lines = [PATHS_MARKER]
+    zoom_main = zoom_main_keys(cameras)
     for cam in cameras:
         key = cam["camera_key"]
         label = cam.get("label") or key
@@ -123,6 +145,8 @@ def build_paths_block(cameras: list) -> str:
         lines.append(f"    source: {rtsp_source(cam, sub=False)}")
         lines.append("    sourceProtocol: tcp")
         lines.append("    record: yes")
+        if key in zoom_main:
+            lines.append(f"    recordSegmentDuration: {ZOOM_MAIN_SEGMENT}   # zoom lens full-res: kept on the car, 15-min files")
         lines.append("")
         lines.append(f"  {key}_sub:")
         lines.append(f"    source: {rtsp_source(cam, sub=True)}")
