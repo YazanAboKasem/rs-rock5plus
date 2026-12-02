@@ -433,6 +433,48 @@ def ptz_position(camera_id: str) -> tuple:
         return None, str(e)
 
 
+# ─── Live joystick ────────────────────────────────────────────────────────────
+# move_vec = continuous pan/tilt at the given speeds (-100..100) while the
+# operator holds the stick. The browser re-sends it about every 250 ms; when the
+# refreshes stop (stick released without a stop, tab closed, network gone) the
+# watchdog stops the lens, so it can never keep turning on its own.
+JOY_DEADMAN = 0.9   # s without a refresh → stop
+_joy = {}           # camera_id → {"vec": (pan, tilt), "last": monotonic time}
+_joy_lock = threading.Lock()
+
+
+def _joy_continuous(camera_id: str, pan: int, tilt: int):
+    cam = CAMERAS.get(camera_id)
+    if not cam:
+        return None
+    return requests.put(
+        f"http://{cam['ip']}/ISAPI/PTZCtrl/channels/{cam['channel']}/continuous",
+        data=build_ptz_xml(pan, tilt, 0).encode("utf-8"),
+        headers={"Content-Type": "application/xml"},
+        auth=HTTPDigestAuth(cam["user"], cam["password"]),
+        timeout=ISAPI_TIMEOUT,
+    )
+
+
+def _joy_watchdog():
+    while True:
+        time.sleep(0.15)
+        now = time.monotonic()
+        with _joy_lock:
+            stale = [c for c, j in _joy.items() if now - j["last"] > JOY_DEADMAN]
+            for c in stale:
+                _joy.pop(c, None)
+        for c in stale:
+            try:
+                _joy_continuous(c, 0, 0)
+                log.info(f"[{c}] → JOY STOP (no refresh)")
+            except Exception as e:
+                log.error(f"[{c}] joystick watchdog stop failed: {e}")
+
+
+threading.Thread(target=_joy_watchdog, daemon=True).start()
+
+
 def execute_ptz(camera_id: str, cmd: dict) -> tuple:
     """Execute a PTZ command via Hikvision ISAPI. Returns (success, error)."""
     cam = CAMERAS.get(camera_id)
@@ -447,7 +489,30 @@ def execute_ptz(camera_id: str, cmd: dict) -> tuple:
 
     base_url = f"http://{ip}/ISAPI/PTZCtrl/channels/{channel}"
 
+    if action != "move_vec":
+        with _joy_lock:
+            _joy.pop(camera_id, None)   # any other command ends a joystick move
+
     try:
+        if action == "move_vec":
+            args = cmd.get("box") or {}
+            pan = max(-100, min(100, int(round(float(args.get("pan", 0))))))
+            tilt = max(-100, min(100, int(round(float(args.get("tilt", 0))))))
+            with _joy_lock:
+                prev = _joy.get(camera_id)
+                if pan == 0 and tilt == 0:
+                    _joy.pop(camera_id, None)
+                else:
+                    _joy[camera_id] = {"vec": (pan, tilt), "last": time.monotonic()}
+            if prev and prev["vec"] == (pan, tilt):
+                return True, None          # same direction: just a keep-alive
+            r = requests.put(f"{base_url}/continuous", data=build_ptz_xml(pan, tilt, 0).encode("utf-8"),
+                             headers={"Content-Type": "application/xml"}, auth=auth, timeout=ISAPI_TIMEOUT)
+            if r.status_code in (200, 204):
+                log.info(f"[{camera_id}] → MOVE_VEC pan={pan} tilt={tilt}")
+                return True, None
+            return False, f"ISAPI error: HTTP {r.status_code} — {r.text[:200]}"
+
         if action == "home":
             preset_url = f"{base_url}/presets/1/goto"
             r = requests.put(preset_url, auth=auth, timeout=ISAPI_TIMEOUT)
@@ -1425,6 +1490,7 @@ def _agent_health() -> dict:
                 if any(os.path.basename(a) == name for a in argv):
                     running.add(name)
     h["running"] = sorted(running)
+    h["caps"] = ["move_vec"]    # live joystick (the wall falls back to move_rel without it)
     if "device_stats.py" not in running:
         try:
             with open("/tmp/device-stats.log", errors="ignore") as f:
