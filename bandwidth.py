@@ -57,12 +57,14 @@ CAP_WINDOW = 900             # probes (≈30 min, nobody watching) over which ma
 CAP_PROBE_AFTER = 15         # calm probes at the target before trying a bit more (while watching)
 CAP_PROBE_STEP = 1.05        # capacity multiplier per successful probe (up to ×1.5)
 CAP_DEFAULT = 1_250_000      # B/s (10 Mbps) until a real capacity has been seen
-CAP_SHARE = 0.85             # fraction of the capacity we plan to use at all
+CAP_SHARE = 0.5              # fraction of the capacity (stream + uploads) used while someone watches;
+                             # 0.85 let video uploads jump to 18 Mbps on a 23 Mbps link (q8b7, 2026-12-01)
 STREAM_HEADROOM = 1.5        # stream rate × this is reserved for the stream
 SAFETY = 62_500              # B/s (0.5 Mbps) always left free on top
 START_RATE = 125_000         # B/s (1 Mbps) when someone starts watching
 MIN_RATE = 32_000            # B/s (0.25 Mbps) floor — uploads never stop completely
 MAX_RATE = 6_000_000         # B/s cap while someone watches
+RAMP_STEP = 16_000           # B/s added per calm probe while below the target
 DECREASE = 0.6               # rate multiplier on a severely congested probe
 READ_BLOCK = 16 * 1024       # bytes per paced read
 LOG_FILE = os.path.expanduser("~/.roadshield/bandwidth.jsonl")
@@ -215,12 +217,12 @@ class Governor:
                 self._calm += 1
                 if self._calm >= CAP_PROBE_AFTER:
                     self._calm = 0
-                    self._cap_bonus = min(1.5, self._cap_bonus * CAP_PROBE_STEP)
+                    self._cap_bonus = min(1.2, self._cap_bonus * CAP_PROBE_STEP)
             with self._lock:
                 if congested:
                     self.rate = max(MIN_RATE, self.rate * DECREASE)
                 elif self.rate < target:
-                    self.rate = min(target, self.rate + max(32_000, (target - self.rate) * 0.25))
+                    self.rate = min(target, self.rate + RAMP_STEP)   # gradual: ~1 Mbps per 16 s
                 else:
                     self.rate = target
         self._record(viewers, r, stream, cap, target, rtt, base, congested)
