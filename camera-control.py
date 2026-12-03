@@ -1468,6 +1468,9 @@ def on_message(ws, message):
         threading.Thread(target=do_restart_service, daemon=True).start()
 
 
+_SERVICE_STARTED = time.time()   # this process starts with the service
+
+
 def _agent_health() -> dict:
     """Code version and whether the other agents run, sent with the hello:
     the WebSocket is often the only way a device's state reaches the server
@@ -1491,6 +1494,25 @@ def _agent_health() -> dict:
                     running.add(name)
     h["running"] = sorted(running)
     h["caps"] = ["move_vec"]    # live joystick (the wall falls back to move_rel without it)
+    # For the dashboard's Power Logs: was the car rebooted, the service
+    # restarted, or only the connection lost since the last session?
+    try:
+        with open("/proc/stat") as f:
+            h["boot"] = next(int(l.split()[1]) for l in f if l.startswith("btime "))
+    except Exception:
+        pass
+    h["svc_start"] = int(_SERVICE_STARTED)
+    try:
+        with open(os.path.expanduser("~/.roadshield/events.log"), "rb") as f:
+            f.seek(0, 2)
+            start = max(0, f.tell() - 16384)
+            f.seek(start)
+            lines = f.read().decode(errors="ignore").splitlines()[1 if start else 0:]
+        keep = [l[:300] for l in lines
+                if any(f"| {k}" in l for k in ("POWER", "SERVICE", "INTERNET", "MODEM", "DASHBOARD"))]
+        h["events"] = keep[-15:]
+    except OSError:
+        pass
     if "device_stats.py" not in running:
         try:
             with open("/tmp/device-stats.log", errors="ignore") as f:
