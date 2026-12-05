@@ -514,6 +514,25 @@ def execute_ptz(camera_id: str, cmd: dict) -> tuple:
             return False, f"ISAPI error: HTTP {r.status_code} — {r.text[:200]}"
 
         if action == "home":
+            # Default view = the collector's home for this camera (zoom lens
+            # facing where the fixed lens sees the road, found at every start;
+            # ~/.roadshield/ptz_home_<ip>.json), at 1x. Preset 1 only if the
+            # collector never found one.
+            try:
+                with open(os.path.expanduser(f"~/.roadshield/ptz_home_{ip.replace('.', '_')}.json")) as f:
+                    h = json.load(f)
+                az, el = int(h["azimuth"]) % 3600, int(h["elevation"])
+            except (OSError, ValueError, KeyError, TypeError):
+                az = el = None
+            if az is not None:
+                xml = (f"<PTZData><AbsoluteHigh><elevation>{el}</elevation><azimuth>{az}</azimuth>"
+                       f"<absoluteZoom>10</absoluteZoom></AbsoluteHigh></PTZData>")
+                r = requests.put(f"{base_url}/absolute", data=xml.encode("utf-8"),
+                                 headers={"Content-Type": "application/xml"}, auth=auth, timeout=ISAPI_TIMEOUT)
+                if r.status_code in (200, 204):
+                    log.info(f"[{camera_id}] → HOME (road view az={az} el={el} 1x)")
+                    return True, None
+                log.warning(f"[{camera_id}] home absolute failed HTTP {r.status_code}, trying preset 1")
             preset_url = f"{base_url}/presets/1/goto"
             r = requests.put(preset_url, auth=auth, timeout=ISAPI_TIMEOUT)
             if r.status_code in (200, 204):
