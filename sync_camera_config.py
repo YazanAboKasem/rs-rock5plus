@@ -45,6 +45,10 @@ MEDIAMTX_CONFIG = os.path.join(SCRIPT_DIR, "mediamtx.yml")
 CAMERAS_CONFIG_JSON = os.path.join(SCRIPT_DIR, "cameras_config.json")
 EVENT_TOKEN_JSON = os.path.join(SCRIPT_DIR, "event_token.json")
 PATHS_MARKER = "paths:"
+# MediaMTX deletes recordings older than 1 day by default. The car is off for
+# days between shifts, so that wiped every file not yet uploaded at the next
+# boot. 0s = MediaMTX never deletes; recording-cleanup.py does, by disk use.
+RECORD_DELETE_AFTER = "0s"
 
 
 def log(msg):
@@ -145,6 +149,7 @@ def build_paths_block(cameras: list) -> str:
         lines.append(f"    source: {rtsp_source(cam, sub=False)}")
         lines.append("    sourceProtocol: tcp")
         lines.append("    record: yes")
+        lines.append(f"    recordDeleteAfter: {RECORD_DELETE_AFTER}   # never: recording-cleanup.py frees space by disk %")
         if key in zoom_main:
             lines.append(f"    recordSegmentDuration: {ZOOM_MAIN_SEGMENT}   # zoom lens full-res: kept on the car, 15-min files")
         lines.append("")
@@ -152,6 +157,7 @@ def build_paths_block(cameras: list) -> str:
         lines.append(f"    source: {rtsp_source(cam, sub=True)}")
         lines.append("    sourceProtocol: tcp")
         lines.append("    record: yes")
+        lines.append(f"    recordDeleteAfter: {RECORD_DELETE_AFTER}")
         lines.append("")
         # Publish-only path (no "source:") for camera-control.py's FFmpeg
         # transcoder to push its browser-compatible H.264 re-encode to —

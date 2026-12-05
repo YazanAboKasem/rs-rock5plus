@@ -2,11 +2,12 @@
 """
 RoadShield — recording-cleanup.py
 ===================================
-Monitors the recordings directory and enforces a maximum size limit per
-stream tier (see TIERS below): "main" (full-res) directories and "sub"
-(low-res, name ends in "_sub") directories are capped independently. When
-a tier's total size exceeds its max_gb, that tier's oldest recording files
-are deleted until it drops below its target_gb (safety margin).
+Keeps the disk from filling: when the filesystem holding recordings/ is
+more than DISK_MAX_PCT % used, the oldest recording files (all streams
+together) are deleted until it is back at DISK_TARGET_PCT %. Recordings
+are otherwise kept as long as there is room — MediaMTX's own age-based
+deletion is turned off (recordDeleteAfter: 0s, sync_camera_config.py).
+The file auto_upload.py is in the middle of uploading is never deleted.
 
 Runs as a background daemon alongside MediaMTX and camera-control.py.
 
@@ -14,6 +15,7 @@ Usage:
   python3 recording-cleanup.py
 """
 
+import json
 import os
 import time
 import logging
@@ -24,21 +26,12 @@ import sys
 RECORDINGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings")
 CHECK_INTERVAL = 60    # Seconds between size checks
 
-# Main (full-res) and sub (low-res) streams are capped independently — a
-# top-level recordings/ subdirectory belongs to the "sub" tier iff its name
-# ends in "_sub" (e.g. recordings/cam1_sub/...), everything else is "main".
-# Main is the local high-quality archive, kept small; sub is what normally
-# gets synced (already small), so its cap is just a safety net against an
-# offline device filling the disk — not meant to be hit in normal use.
-TIERS = {
-    "main": {"max_gb": 100, "target_gb": 90},
-    "sub":  {"max_gb": 50,  "target_gb": 45},
-}
+# Disk-use thresholds (percent of the filesystem, like `df`).
+DISK_MAX_PCT = 90      # start deleting above this
+DISK_TARGET_PCT = 88   # ...down to this
 
+IN_PROGRESS_FILE = os.path.expanduser("~/.roadshield/upload_in_progress.json")
 
-def tier_of(top_dir: str) -> str:
-    """Classify a top-level recordings/ subdirectory as 'main' or 'sub'."""
-    return "sub" if top_dir.endswith("_sub") else "main"
 
 # ─── Logging ────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -60,31 +53,6 @@ signal.signal(signal.SIGINT, signal_handler)
 signal.signal(signal.SIGTERM, signal_handler)
 
 
-def get_dir_size_bytes(path: str, tier: str = None) -> int:
-    """
-    Calculate total size of all files in a directory tree (bytes).
-    If `tier` is given, only counts files under top-level subdirectories
-    belonging to that tier ('main' or 'sub').
-    """
-    total = 0
-    try:
-        for entry in os.scandir(path):
-            if not entry.is_dir():
-                continue
-            if tier is not None and tier_of(entry.name) != tier:
-                continue
-            for dirpath, _dirnames, filenames in os.walk(entry.path):
-                for f in filenames:
-                    fp = os.path.join(dirpath, f)
-                    try:
-                        total += os.path.getsize(fp)
-                    except OSError:
-                        pass
-    except OSError:
-        pass
-    return total
-
-
 def bytes_to_gb(b: int) -> float:
     """Convert bytes to gigabytes."""
     return b / (1024 ** 3)
@@ -95,19 +63,15 @@ def gb_to_bytes(gb: float) -> int:
     return int(gb * (1024 ** 3))
 
 
-def get_all_recording_files(path: str, tier: str = None) -> list:
+def get_all_recording_files(path: str) -> list:
     """
     Get all recording files sorted by modification time (oldest first).
-    If `tier` is given, only includes files under top-level subdirectories
-    belonging to that tier ('main' or 'sub').
     Returns list of (filepath, size_bytes, mtime) tuples.
     """
     files = []
     try:
         for entry in os.scandir(path):
             if not entry.is_dir():
-                continue
-            if tier is not None and tier_of(entry.name) != tier:
                 continue
             for dirpath, _dirnames, filenames in os.walk(entry.path):
                 for f in filenames:
@@ -125,59 +89,60 @@ def get_all_recording_files(path: str, tier: str = None) -> list:
     return files
 
 
+def disk_usage(path: str):
+    """(used_bytes, total_bytes) of the filesystem holding `path`, as df counts it."""
+    st = os.statvfs(path)
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    avail = st.f_bavail * st.f_frsize
+    return used, used + avail
+
+
+def _uploading_now():
+    """Absolute path of the file auto_upload.py is uploading, or None."""
+    try:
+        with open(IN_PROGRESS_FILE) as f:
+            rel = json.load(f).get("rel")
+        return os.path.join(RECORDINGS_DIR, rel) if rel else None
+    except Exception:
+        return None
+
+
 def cleanup_recordings():
-    """
-    Check each tier's (main/sub) recordings size independently and delete
-    that tier's oldest files if it's over its own limit. A full sub-stream
-    directory never counts against — or gets trimmed by — the main cap, and
-    vice versa.
-    """
+    """Delete the oldest recordings while the disk is above DISK_MAX_PCT %."""
     if not os.path.isdir(RECORDINGS_DIR):
         return
-
-    for tier, limits in TIERS.items():
-        _cleanup_tier(tier, limits["max_gb"], limits["target_gb"])
-
-
-def _cleanup_tier(tier: str, max_gb: float, target_gb: float):
-    total_bytes = get_dir_size_bytes(RECORDINGS_DIR, tier=tier)
-    total_gb = bytes_to_gb(total_bytes)
-    max_bytes = gb_to_bytes(max_gb)
-    target_bytes = gb_to_bytes(target_gb)
-
-    if total_bytes <= max_bytes:
-        log.debug(f"[{tier}] Recordings size: {total_gb:.2f} GB — within limit ({max_gb} GB)")
+    used, total = disk_usage(RECORDINGS_DIR)
+    if total <= 0 or used * 100 <= DISK_MAX_PCT * total:
+        log.debug(f"Disk {used * 100 / max(total, 1):.1f}% used — within limit ({DISK_MAX_PCT}%)")
         return
 
+    target = total * DISK_TARGET_PCT // 100
     log.warning(
-        f"[{tier}] Recordings size {total_gb:.2f} GB exceeds limit of {max_gb} GB. "
-        f"Cleaning up to {target_gb} GB..."
+        f"Disk {used * 100 / total:.1f}% used (> {DISK_MAX_PCT}%). "
+        f"Deleting oldest recordings down to {DISK_TARGET_PCT}%..."
     )
-
-    files = get_all_recording_files(RECORDINGS_DIR, tier=tier)
+    keep = _uploading_now()
     deleted_count = 0
     deleted_bytes = 0
-
-    for filepath, file_size, mtime in files:
-        if total_bytes <= target_bytes:
+    for filepath, file_size, _mtime in get_all_recording_files(RECORDINGS_DIR):
+        if used <= target:
             break
-
+        if filepath == keep:
+            continue
         try:
             os.remove(filepath)
-            total_bytes -= file_size
+            used -= file_size
             deleted_count += 1
             deleted_bytes += file_size
-            log.info(f"[{tier}] Deleted: {filepath} ({bytes_to_gb(file_size):.3f} GB)")
+            log.info(f"Deleted: {filepath} ({bytes_to_gb(file_size):.3f} GB)")
         except OSError as e:
-            log.error(f"[{tier}] Failed to delete {filepath}: {e}")
+            log.error(f"Failed to delete {filepath}: {e}")
 
-    # Clean up empty directories
     _remove_empty_dirs(RECORDINGS_DIR)
-
+    used, total = disk_usage(RECORDINGS_DIR)
     log.info(
-        f"[{tier}] Cleanup complete: deleted {deleted_count} files "
-        f"({bytes_to_gb(deleted_bytes):.2f} GB freed). "
-        f"Current size: {bytes_to_gb(total_bytes):.2f} GB"
+        f"Cleanup complete: deleted {deleted_count} files "
+        f"({bytes_to_gb(deleted_bytes):.2f} GB freed). Disk now {used * 100 / total:.1f}% used"
     )
 
 
@@ -201,8 +166,7 @@ def main():
     log.info("=" * 60)
     log.info("RoadShield Recording Cleanup Service")
     log.info(f"  Recordings : {RECORDINGS_DIR}")
-    for tier, limits in TIERS.items():
-        log.info(f"  [{tier}] max: {limits['max_gb']} GB, target: {limits['target_gb']} GB")
+    log.info(f"  Disk limit : delete oldest above {DISK_MAX_PCT}% used, down to {DISK_TARGET_PCT}%")
     log.info(f"  Check every: {CHECK_INTERVAL}s")
     log.info("=" * 60)
 

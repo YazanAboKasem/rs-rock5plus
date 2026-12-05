@@ -194,7 +194,7 @@ DEFAULTS = {
     # turns the zoom lens onto that point. Seconds, works at night, no image
     # matching; the 30° scan + SIFT is only the fallback.
     "home_linkage": True,
-    "min_free_gb": 50,            # stop writing below this much free disk
+    "min_free_gb": 20,            # stop writing below this much free disk (recordings fill to 90%: ~47 GB free on a 469 GB disk)
     "max_per_day": 15000,         # per camera per lens
 }
 TIMEOUT = 8
