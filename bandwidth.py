@@ -118,8 +118,7 @@ class Governor:
             for w in requests.get(f"{MEDIAMTX_API}/v3/webrtcsessions/list", timeout=2).json().get("items", []):
                 out[w.get("path")] = out.get(w.get("path"), 0) + int(w.get("bytesSent", 0))
             for r in requests.get(f"{MEDIAMTX_API}/v3/rtspsessions/list", timeout=2).json().get("items", []):
-                host = r.get("remoteAddr", "").rsplit(":", 1)[0].strip("[]")
-                if r.get("state") == "read" and not (host.startswith("127.") or host == "::1"):
+                if r.get("state") == "read" and self._remote_session(r):
                     out[r.get("path")] = out.get(r.get("path"), 0) + int(r.get("bytesSent", 0))
         except Exception:
             return None
@@ -142,10 +141,18 @@ class Governor:
         try:
             s = requests.get(f"{MEDIAMTX_API}/v3/{REMOTE_CHECK_READER_TYPES[rtype]}/get/{session_id}",
                              timeout=2).json()
-            host = s.get("remoteAddr", "").rsplit(":", 1)[0].strip("[]")
-            return not (host.startswith("127.") or host == "::1")
+            return Governor._remote_session(s)
         except Exception:
             return True  # can't tell → assume a real viewer, protect the live stream
+
+    @staticmethod
+    def _remote_session(s):
+        """A reader that sends over LTE: a non-local address, or the dashboard relay pulling through the
+        reverse SSH tunnel (arrives from 127.0.0.1, tagged ?rs=relay in the relay's source URL)."""
+        if "rs=relay" in (s.get("query") or ""):
+            return True
+        host = s.get("remoteAddr", "").rsplit(":", 1)[0].strip("[]")
+        return not (host.startswith("127.") or host == "::1")
 
     # ── RTT probe ──
     def _probe(self):
