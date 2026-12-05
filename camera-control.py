@@ -441,6 +441,39 @@ def ptz_position(camera_id: str) -> tuple:
 JOY_DEADMAN = 0.9   # s without a refresh → stop
 _joy = {}           # camera_id → {"vec": (pan, tilt), "last": monotonic time}
 _joy_lock = threading.Lock()
+_home_gen = {}      # camera_id → command counter, so a newer command cancels the home zoom-out
+
+
+def _home_zoom_out(camera_id, base_url, auth, gen):
+    """After the home linkage turn: wait until the lens stops, then zoom to
+    1x at that spot — unless another command for this camera came first."""
+    prev, deadline = None, time.monotonic() + 8
+    while time.monotonic() < deadline:
+        time.sleep(0.4)
+        if _home_gen.get(camera_id) != gen:
+            return
+        try:
+            st = requests.get(f"{base_url}/status", auth=auth, timeout=ISAPI_TIMEOUT)
+            pos = tuple(int(m.group(1)) if (m := re.search(rf"<{k}>(-?\d+)</{k}>", st.text)) else None
+                        for k in ("elevation", "azimuth"))
+        except requests.RequestException:
+            continue
+        if None in pos:
+            continue
+        if pos == prev:
+            break
+        prev = pos
+    if prev is None or _home_gen.get(camera_id) != gen:
+        return
+    el, az = prev
+    xml = (f"<PTZData><AbsoluteHigh><elevation>{el}</elevation><azimuth>{az}</azimuth>"
+           f"<absoluteZoom>10</absoluteZoom></AbsoluteHigh></PTZData>")
+    try:
+        requests.put(f"{base_url}/absolute", data=xml.encode("utf-8"),
+                     headers={"Content-Type": "application/xml"}, auth=auth, timeout=ISAPI_TIMEOUT)
+        log.info(f"[{camera_id}] home: at fixed-lens centre az={az} el={el}, zoom 1x")
+    except requests.RequestException as e:
+        log.warning(f"[{camera_id}] home zoom-out failed: {e}")
 
 
 def _joy_continuous(camera_id: str, pan: int, tilt: int):
@@ -489,6 +522,8 @@ def execute_ptz(camera_id: str, cmd: dict) -> tuple:
 
     base_url = f"http://{ip}/ISAPI/PTZCtrl/channels/{channel}"
 
+    _home_gen[camera_id] = _home_gen.get(camera_id, 0) + 1   # any command cancels a pending home zoom-out
+
     if action != "move_vec":
         with _joy_lock:
             _joy.pop(camera_id, None)   # any other command ends a joystick move
@@ -514,10 +549,26 @@ def execute_ptz(camera_id: str, cmd: dict) -> tuple:
             return False, f"ISAPI error: HTTP {r.status_code} — {r.text[:200]}"
 
         if action == "home":
-            # Default view = the collector's home for this camera (zoom lens
-            # facing where the fixed lens sees the road, found at every start;
-            # ~/.roadshield/ptz_home_<ip>.json), at 1x. Preset 1 only if the
-            # collector never found one.
+            # Back to the fixed lens: the camera's own lens linkage —
+            # Position3D on PTZ channel 2 at the centre of the fixed lens's
+            # picture (0–255, centre is the same with or without ImageFlip)
+            # turns the zoom lens there with the factory calibration (~1.5 s),
+            # then zoom out to 1x once it has stopped. Fallbacks: the
+            # collector's saved road home, then preset 1.
+            xml = ('<?xml version="1.0" encoding="UTF-8"?><Position3D><StartPoint><positionX>128</positionX>'
+                   '<positionY>128</positionY></StartPoint><EndPoint><positionX>128</positionX>'
+                   '<positionY>128</positionY></EndPoint></Position3D>')
+            try:
+                r = requests.put(f"http://{ip}/ISAPI/PTZCtrl/channels/2/position3D", data=xml.encode("utf-8"),
+                                 headers={"Content-Type": "application/xml"}, auth=auth, timeout=ISAPI_TIMEOUT)
+                linked = r.status_code in (200, 204)
+            except requests.RequestException:
+                linked = False
+            if linked:
+                gen = _home_gen.get(camera_id)
+                threading.Thread(target=_home_zoom_out, args=(camera_id, base_url, auth, gen), daemon=True).start()
+                log.info(f"[{camera_id}] → HOME (lens linkage to fixed-lens centre, then 1x)")
+                return True, None
             try:
                 with open(os.path.expanduser(f"~/.roadshield/ptz_home_{ip.replace('.', '_')}.json")) as f:
                     h = json.load(f)
