@@ -446,7 +446,7 @@ IMAGE_FIELDS = [
     "Gain/GainLimit",
     "DSS/enabled", "DSS/DSSLevel",
     "WDR/mode", "WDR/WDRLevel",
-    "BLC/enabled", "HLC/enabled", "HLC/HLCLevel",
+    "BLC/BLCMode", "HLC/enabled",   # HLCLevel: 403 notSupport on TandemVu (tested live)
     "Dehaze/DehazeMode",
     "NoiseReduce/mode", "NoiseReduce/GeneralMode/generalLevel",
     "Sharpness/SharpnessLevel",
@@ -488,7 +488,16 @@ def image_settings(camera_id, lens=None):
         if cp.status_code == 200:
             caps = _xml_strip_ns(ET.fromstring(cp.content))
         out = {}
+        # BLC only applies with its region: off = enabled false (no BLCMode in the
+        # config), on = enabled true + BLCMode, so it's shown as one "mode" list.
+        blc = conf.find("BLC")
+        if blc is not None and caps is not None and caps.find("BLC/BLCMode") is not None:
+            on = (blc.findtext("enabled") or "").strip() == "true"
+            out["BLC/BLCMode"] = {"v": (blc.findtext("BLCMode") or "CLOSE").strip() if on else "CLOSE",
+                                  "opt": [o.strip() for o in caps.find("BLC/BLCMode").get("opt", "").split(",") if o.strip()]}
         for path in IMAGE_FIELDS:
+            if path in out:
+                continue
             el = conf.find(path)
             if el is None or el.text is None:
                 continue
@@ -526,6 +535,20 @@ def image_apply(camera_id, lens, changes):
             return False, f"{path}: bad value {val}"
         by_section.setdefault(path.split("/", 1)[0], []).append((path.split("/", 1)[1], val))
     errors = []
+    blc = dict(by_section.pop("BLC", []))
+    if blc:
+        mode = blc.get("BLCMode", "CLOSE")
+        body = ('<BLC version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">' +
+                ("<enabled>false</enabled>" if mode == "CLOSE" else f"<enabled>true</enabled><BLCMode>{mode}</BLCMode>") + "</BLC>")
+        try:
+            p = requests.put(f"http://{cam['ip']}/ISAPI/Image/channels/{ch}/BLC", data=body.encode(),
+                             headers={"Content-Type": "application/xml"}, auth=auth, timeout=ISAPI_TIMEOUT)
+            if p.status_code not in (200, 204):
+                errors.append(f"BLC: HTTP {p.status_code}")
+            else:
+                log.info(f"[{camera_id}] image {lens or 'zoom'} ch{ch} BLC: mode={mode}")
+        except Exception as e:
+            errors.append(f"BLC: {e}")
     for section, items in by_section.items():
         url = f"http://{cam['ip']}/ISAPI/Image/channels/{ch}/{_IMG_URL.get(section, section)}"
         try:
