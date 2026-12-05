@@ -433,6 +433,129 @@ def ptz_position(camera_id: str) -> tuple:
         return None, str(e)
 
 
+# ─── Lens image settings (super admin panel on the Wall) ──────────────────────
+# image_get / image_set read and change a whitelist of the lens's ISAPI image
+# settings (EIS, day/night, shutter, WDR, ...). Each section is GET → edit →
+# PUT on its own URL, and every value is checked against the camera's own
+# capabilities first. lens "fixed" = channel 2 of a TandemVu, else the PTZ lens.
+IMAGE_FIELDS = [
+    "EIS/enabled",
+    "IrcutFilter/IrcutFilterType", "IrcutFilter/nightToDayFilterLevel",
+    "Exposure/ExposureType",
+    "Shutter/maxShutterLevelLimit", "Shutter/minShutterLevelLimit",
+    "Gain/GainLimit",
+    "DSS/enabled", "DSS/DSSLevel",
+    "WDR/mode", "WDR/WDRLevel",
+    "BLC/enabled", "HLC/enabled", "HLC/HLCLevel",
+    "Dehaze/DehazeMode",
+    "NoiseReduce/mode", "NoiseReduce/GeneralMode/generalLevel",
+    "Sharpness/SharpnessLevel",
+    "Color/brightnessLevel", "Color/contrastLevel", "Color/saturationLevel",
+    "WhiteBalance/WhiteBalanceStyle",
+    "FocusConfiguration/focusLimited",
+]
+_IMG_URL = {"FocusConfiguration": "focusConfiguration"}
+
+
+def _xml_strip_ns(root):
+    for el in root.iter():
+        if isinstance(el.tag, str) and "}" in el.tag:
+            el.tag = el.tag.split("}", 1)[1]
+    return root
+
+
+def _image_target(camera_id, lens):
+    cam = CAMERAS.get(camera_id)
+    if not cam:
+        return None, None, None
+    ch = 2 if lens == "fixed" else cam["channel"]
+    return cam, ch, HTTPDigestAuth(cam["user"], cam["password"])
+
+
+def image_settings(camera_id, lens=None):
+    """({path: {"v": value, "opt": [...] | "min"/"max"}}, error) for IMAGE_FIELDS."""
+    cam, ch, auth = _image_target(camera_id, lens)
+    if not cam:
+        return None, f"Camera {camera_id} not in local config"
+    try:
+        base = f"http://{cam['ip']}/ISAPI/Image/channels/{ch}"
+        cfg = requests.get(base, auth=auth, timeout=ISAPI_TIMEOUT)
+        if cfg.status_code != 200:
+            return None, f"Image settings unavailable: HTTP {cfg.status_code}"
+        conf = _xml_strip_ns(ET.fromstring(cfg.content))
+        caps = None
+        cp = requests.get(base + "/capabilities", auth=auth, timeout=ISAPI_TIMEOUT)
+        if cp.status_code == 200:
+            caps = _xml_strip_ns(ET.fromstring(cp.content))
+        out = {}
+        for path in IMAGE_FIELDS:
+            el = conf.find(path)
+            if el is None or el.text is None:
+                continue
+            f = {"v": el.text.strip()}
+            ce = caps.find(path) if caps is not None else None
+            if ce is not None:
+                if ce.get("opt"):
+                    f["opt"] = [o.strip() for o in ce.get("opt").split(",") if o.strip()]
+                if ce.get("min") is not None and ce.get("max") is not None:
+                    f["min"], f["max"] = int(ce.get("min")), int(ce.get("max"))
+            out[path] = f
+        return {"fields": out, "channel": ch, "lens": lens or "zoom"}, None
+    except Exception as e:
+        return None, str(e)
+
+
+def image_apply(camera_id, lens, changes):
+    """Apply {path: value} (only IMAGE_FIELDS, values within the camera's
+    capabilities), one PUT per section. Returns (ok, error)."""
+    current, err = image_settings(camera_id, lens)
+    if err:
+        return False, err
+    cam, ch, auth = _image_target(camera_id, lens)
+    by_section = {}
+    for path, val in (changes or {}).items():
+        f = current["fields"].get(path)
+        if path not in IMAGE_FIELDS or f is None:
+            return False, f"Not adjustable on this lens: {path}"
+        val = str(val).strip()
+        if "opt" in f and val not in f["opt"]:
+            return False, f"{path}: {val} not in {f['opt']}"
+        if "min" in f and not (re.fullmatch(r"-?\d+", val) and f["min"] <= int(val) <= f["max"]):
+            return False, f"{path}: {val} outside {f['min']}..{f['max']}"
+        if "opt" not in f and "min" not in f and not (val in ("true", "false") or (re.fullmatch(r"\d+", val) and int(val) <= 100)):
+            return False, f"{path}: bad value {val}"
+        by_section.setdefault(path.split("/", 1)[0], []).append((path.split("/", 1)[1], val))
+    errors = []
+    for section, items in by_section.items():
+        url = f"http://{cam['ip']}/ISAPI/Image/channels/{ch}/{_IMG_URL.get(section, section)}"
+        try:
+            r = requests.get(url, auth=auth, timeout=ISAPI_TIMEOUT)
+            body = r.text
+            for sub, val in items:
+                # edit the text of the element at this sub-path, keeping the XML as the camera sent it
+                tags, pos = sub.split("/"), 0
+                for t in tags[:-1]:
+                    m = re.compile(rf"<{t}[\s>]").search(body, pos)
+                    pos = m.end() if m else -1
+                    if pos < 0:
+                        break
+                m = re.compile(rf"<{tags[-1]}>[^<]*</{tags[-1]}>").search(body, pos) if pos >= 0 else None
+                if not m:
+                    errors.append(f"{section}/{sub}: not found")
+                    continue
+                body = body[:m.start()] + f"<{tags[-1]}>{val}</{tags[-1]}>" + body[m.end():]
+            p = requests.put(url, data=body.encode("utf-8"), headers={"Content-Type": "application/xml"},
+                             auth=auth, timeout=ISAPI_TIMEOUT)
+            if p.status_code not in (200, 204):
+                errors.append(f"{section}: HTTP {p.status_code} {re.sub(r'<[^>]+>', ' ', p.text)[:120].strip()}")
+            else:
+                log.info(f"[{camera_id}] image {lens or 'zoom'} ch{ch} {section}: " +
+                         ", ".join(f"{s}={v}" for s, v in items))
+        except Exception as e:
+            errors.append(f"{section}: {e}")
+    return (not errors), ("; ".join(errors) or None)
+
+
 # ─── Live joystick ────────────────────────────────────────────────────────────
 # move_vec = continuous pan/tilt at the given speeds (-100..100) while the
 # operator holds the stick. The browser re-sends it about every 250 ms; when the
@@ -1343,6 +1466,22 @@ def _ptz_worker():
     while True:
         ws, data = _ptz_queue.get()
         camera_id = data.get("camera_id")
+        if data.get("action") in ("image_get", "image_set"):
+            box = data.get("box") or {}
+            lens = "fixed" if box.get("lens") == "fixed" else None
+            ok, error = True, None
+            if data.get("action") == "image_set":
+                ok, error = image_apply(camera_id, lens, box.get("set") or {})
+            settings, gerr = image_settings(camera_id, lens)
+            send_ws_event(ws, "ptz.command.ack", {
+                "camera_id": camera_id,
+                "command_id": data.get("command_id"),
+                "request_id": data.get("command_id"),
+                "success": ok and settings is not None,
+                "error": error or gerr,
+                "image": settings,
+            })
+            continue
         if data.get("action") == "status":
             # Answer with the position; request_id lets Laravel match the reply
             position, error = ptz_position(camera_id)
