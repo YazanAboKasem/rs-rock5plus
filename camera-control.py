@@ -1578,6 +1578,12 @@ def on_message(ws, message):
         # Run diagnostics in separate thread to prevent WS lockups
         threading.Thread(target=run_diagnostics, args=(ws, request_id), daemon=True).start()
 
+    elif event == "perf.start":
+        _perf_start(ws, data)
+
+    elif event == "perf.stop":
+        _perf_stop(ws, data)
+
     elif event == "sync.start":
         request_id = data.get("request_id")
         vps_config = data.get("vps", {})
@@ -1725,7 +1731,7 @@ def _agent_health() -> dict:
                 if any(os.path.basename(a) == name for a in argv):
                     running.add(name)
     h["running"] = sorted(running)
-    h["caps"] = ["move_vec"]    # live joystick (the wall falls back to move_rel without it)
+    h["caps"] = ["move_vec", "perf"]    # live joystick (the wall falls back to move_rel without it)
     # For the dashboard's Power Logs: was the car rebooted, the service
     # restarted, or only the connection lost since the last session?
     try:
@@ -1842,6 +1848,107 @@ def websocket_client_thread():
         backoff = min(30.0, backoff * 1.5)
 
 
+# ─── Test Mode → Performance (power-supply stress test, perf_test.py) ────────
+_PERF_DIR = os.path.expanduser("~/.roadshield/perf")
+_PERF_STATE = os.path.join(_PERF_DIR, "current.json")
+
+
+def _perf_running():
+    try:
+        with open(_PERF_STATE) as f:
+            st = json.load(f)
+        os.kill(int(st.get("pid", 0)), 0)
+        return st
+    except Exception:
+        return None
+
+
+def _perf_start(ws, data):
+    rid = str(data.get("request_id") or f"perf_{int(time.time())}")
+    rid = "".join(c for c in rid if c.isalnum() or c in "_-")[:64]
+    try:
+        dur = max(120, min(3600, int(data.get("duration", 600))))
+        stage = max(10, min(300, int(data.get("stage_s", 30))))
+    except (TypeError, ValueError):
+        dur, stage = 600, 30
+    cur = _perf_running()
+    if cur:
+        send_ws_event(ws, "perf.ack", {"request_id": rid, "status": "busy", "running": cur.get("request_id")})
+        return
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "perf_test.py")
+    try:
+        with open("/tmp/perf-test.log", "a") as lf:
+            subprocess.Popen([sys.executable, script, "run", rid, str(dur), str(stage)],
+                             stdout=lf, stderr=lf, start_new_session=True)
+        log.info(f"[perf] started {rid} ({dur}s, {stage}s per stage)")
+        send_ws_event(ws, "perf.ack", {"request_id": rid, "status": "started", "duration": dur, "stage_s": stage})
+    except Exception as e:
+        send_ws_event(ws, "perf.ack", {"request_id": rid, "status": "error", "error": str(e)})
+
+
+def _perf_stop(ws, data):
+    cur = _perf_running()
+    if not cur:
+        send_ws_event(ws, "perf.ack", {"request_id": data.get("request_id"), "status": "not_running"})
+        return
+    try:
+        os.killpg(int(cur["pid"]), signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(int(cur["pid"]), signal.SIGTERM)
+        except Exception:
+            pass
+    log.info(f"[perf] stop requested for {cur.get('request_id')}")
+    send_ws_event(ws, "perf.ack", {"request_id": cur.get("request_id"), "status": "stopping"})
+
+
+def _perf_reporter():
+    """Streams new perf samples to the server every 2 s, and reports finished
+    tests (also the one a power cut interrupted, found on the next boot)."""
+    try:
+        import perf_test
+        lost = perf_test.stale_state()
+        if lost:
+            log.warning(f"[perf] {lost['request_id']}: {lost['reason']} — {lost['note']}")
+    except Exception as e:
+        log.error(f"[perf] reporter disabled: {e}")
+        return
+    offsets = {}
+    while True:
+        time.sleep(2)
+        if not ws_connected or _current_ws is None:
+            continue
+        try:
+            st = _perf_running()
+            if st and st.get("out"):
+                rid, path = st["request_id"], st["out"]
+                off = offsets.get(rid, 0)
+                with open(path) as f:
+                    f.seek(off)
+                    chunk = f.read()
+                    offsets[rid] = f.tell()
+                rows = []
+                for line in chunk.splitlines():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+                if rows:
+                    send_ws_event(_current_ws, "perf.progress", {"request_id": rid, "stage": st.get("stage"),
+                                                                 "stages": st.get("stages"), "end": st.get("end"),
+                                                                 "rows": rows[-60:]})
+            for sp in glob.glob(os.path.join(_PERF_DIR, "*.summary.json")):
+                if os.path.exists(sp + ".sent"):
+                    continue
+                with open(sp) as f:
+                    summ = json.load(f)
+                send_ws_event(_current_ws, "perf.done", {"request_id": summ.get("request_id"), "summary": summ})
+                open(sp + ".sent", "w").close()
+                log.info(f"[perf] reported {summ.get('request_id')}: {summ.get('verdict')} — {summ.get('note')}")
+        except Exception as e:
+            log.debug(f"[perf] reporter: {e}")
+
+
 # ─── Main loop ───────────────────────────────────────────────────────────────
 import ssl
 
@@ -1856,6 +1963,7 @@ def main():
 
     # Start WebSocket client in separate daemon thread
     threading.Thread(target=websocket_client_thread, daemon=True).start()
+    threading.Thread(target=_perf_reporter, daemon=True).start()
 
     # Upload recordings in the background whenever nobody is watching live.
     if AUTO_UPLOAD:

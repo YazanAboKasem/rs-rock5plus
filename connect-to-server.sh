@@ -62,6 +62,7 @@ CAMERA_CTRL_PID=""
 REC_CLEANUP_PID=""
 DEVICE_STATS_PID=""
 COLLECTOR_PID=""
+RELAY_PID=""
 
 # ─── Colors ───────────────────────────────────────────────────────────────────
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'
@@ -124,6 +125,7 @@ cleanup() {
     echo ""
     log "إيقاف النظام..."
     clear_tunnel
+    [[ -n "$RELAY_PID" ]] && kill "$RELAY_PID" 2>/dev/null && log "relay_tunnel.py متوقف."
     [[ -n "$COLLECTOR_PID" ]] && kill "$COLLECTOR_PID" 2>/dev/null && log "data_collector.py متوقف."
     [[ -n "$DEVICE_STATS_PID" ]] && kill "$DEVICE_STATS_PID" 2>/dev/null && log "device_stats.py متوقف."
     [[ -n "$REC_CLEANUP_PID" ]] && kill "$REC_CLEANUP_PID" 2>/dev/null && log "recording-cleanup.py متوقف."
@@ -290,6 +292,15 @@ else
     warn "device_stats.py غير موجود أو python3 غير متاح — مراقبة الموارد غير مفعّلة."
 fi
 echo ""
+
+# ─── 1e. Live-stream relay tunnel (RTSP 8554 -> server, port given by the server) ─
+# No per-car setup: a newly registered car gets its relay on first start.
+# Stays idle on cars that still run the older rs-relay-tunnel.service.
+if command -v python3 &>/dev/null && [[ -f "relay_tunnel.py" ]]; then
+    python3 relay_tunnel.py --url="$LARAVEL_URL" --token="$SURVEILLANCE_TOKEN" --server-name="$SERVER_ID" > /tmp/relay-tunnel-py.log 2>&1 &
+    RELAY_PID=$!
+    log "relay_tunnel.py يعمل (PID: $RELAY_PID)"
+fi
 
 # ─── 2. Start Cloudflare Tunnel ───────────────────────────────────────────────
 log "تشغيل Cloudflare Tunnel..."
