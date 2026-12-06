@@ -1584,6 +1584,9 @@ def on_message(ws, message):
     elif event == "perf.stop":
         _perf_stop(ws, data)
 
+    elif event == "storage.stats":
+        threading.Thread(target=_storage_stats, args=(ws, data.get("request_id")), daemon=True).start()
+
     elif event == "sync.start":
         request_id = data.get("request_id")
         vps_config = data.get("vps", {})
@@ -1731,7 +1734,7 @@ def _agent_health() -> dict:
                 if any(os.path.basename(a) == name for a in argv):
                     running.add(name)
     h["running"] = sorted(running)
-    h["caps"] = ["move_vec", "perf"]    # live joystick (the wall falls back to move_rel without it)
+    h["caps"] = ["move_vec", "perf", "storage"]    # live joystick (the wall falls back to move_rel without it)
     # For the dashboard's Power Logs: was the car rebooted, the service
     # restarted, or only the connection lost since the last session?
     try:
@@ -1861,6 +1864,18 @@ def _perf_running():
         return st
     except Exception:
         return None
+
+
+def _storage_stats(ws, request_id):
+    """Device settings → Storage: what this car holds and has not uploaded, per camera."""
+    try:
+        import storage_stats
+        stats, err = storage_stats.collect(), None
+    except Exception as e:
+        stats, err = None, str(e)
+        log.error(f"[storage] stats failed: {e}")
+    send_ws_event(ws, "storage.stats.ack", {"request_id": request_id, "success": stats is not None,
+                                            "error": err, "stats": stats})
 
 
 def _perf_start(ws, data):
