@@ -1734,7 +1734,7 @@ def _agent_health() -> dict:
                 if any(os.path.basename(a) == name for a in argv):
                     running.add(name)
     h["running"] = sorted(running)
-    h["caps"] = ["move_vec", "perf", "storage"]    # live joystick (the wall falls back to move_rel without it)
+    h["caps"] = ["move_vec", "perf", "storage", "events"]    # live joystick (the wall falls back to move_rel without it)
     # For the dashboard's Power Logs: was the car rebooted, the service
     # restarted, or only the connection lost since the last session?
     try:
@@ -1764,6 +1764,59 @@ def _agent_health() -> dict:
 
 
 _ws_since = None
+
+_EVENTS_SHIP_STATE = os.path.expanduser("~/.roadshield/events_shipped.json")
+
+
+def _events_since(last):
+    """events.log lines (oldest first) whose timestamp is >= last ("YYYY-MM-DD HH:MM:SS")."""
+    base = os.path.expanduser("~/.roadshield/events.log")
+    out = []
+    for path in (base + ".1", base):            # rotated file first
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                start = max(0, size - 65536)
+                f.seek(start)
+                chunk = f.read().decode(errors="ignore").splitlines()[1 if start else 0:]
+                if start and chunk and chunk[0][:19] >= last:
+                    f.seek(0)                   # the tail doesn't reach back far enough — read it all
+                    chunk = f.read().decode(errors="ignore").splitlines()
+        except OSError:
+            continue
+        out.extend(l[:400] for l in chunk if len(l) > 22 and l[:19] >= last and l[4] == "-")
+    return out
+
+
+def _events_shipper(ws):
+    """Fleet Reports: send new events.log lines (CAMERA / POWER / INTERNET …) to the
+    server every minute while this WebSocket is up. The server ignores duplicates,
+    so lines at the last shipped second are simply sent again."""
+    try:
+        with open(_EVENTS_SHIP_STATE) as f:
+            last = json.load(f).get("last") or ""
+    except Exception:
+        last = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 14 * 86400))
+    while ws_connected and _current_ws is ws:
+        try:
+            lines = _events_since(last)
+            for i in range(0, len(lines), 200):
+                batch = lines[i:i + 200]
+                payload = json.dumps({"event": "events.batch", "data": {"lines": batch}})
+                with _ws_send_lock:
+                    ws.send(payload)            # raises if the socket is gone → retried next round
+                last = batch[-1][:19]
+                with open(_EVENTS_SHIP_STATE + ".tmp", "w") as f:
+                    json.dump({"last": last}, f)
+                os.replace(_EVENTS_SHIP_STATE + ".tmp", _EVENTS_SHIP_STATE)
+                time.sleep(1)
+        except Exception as e:
+            log.warning(f"[events] ship failed: {e}")
+        for _ in range(60):
+            if not (ws_connected and _current_ws is ws):
+                return
+            time.sleep(1)
 
 
 def _event(kind, text):
@@ -1801,6 +1854,7 @@ def on_open(ws):
             send_ws_event(ws, "heartbeat", {"timestamp": time.time()})
             time.sleep(30)
     threading.Thread(target=heartbeat_loop, daemon=True).start()
+    threading.Thread(target=_events_shipper, args=(ws,), daemon=True).start()
 
 
 def on_close(ws, close_status_code, close_msg):
