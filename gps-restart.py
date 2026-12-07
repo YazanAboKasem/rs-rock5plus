@@ -31,12 +31,20 @@ PORTS = ("if03", "if02")  # secondary AT port first, primary as fallback
 
 
 def at(ser, cmd, wait=3.0):
-    ser.reset_input_buffer()
+    try:
+        ser.reset_input_buffer()
+    except serial.SerialException:
+        pass
     ser.write((cmd + "\r\n").encode())
     resp = ""
     deadline = time.time() + wait
     while time.time() < deadline:
-        resp += ser.read(ser.in_waiting or 1).decode(errors="ignore")
+        try:
+            resp += ser.read(ser.in_waiting or 1).decode(errors="ignore")
+        except serial.SerialException:
+            # ModemManager read the same bytes first ("readiness to read but
+            # returned no data"): not fatal, keep waiting for our reply
+            time.sleep(0.05)
         if "OK" in resp or "ERROR" in resp:
             break
     return " ".join(resp.split())
