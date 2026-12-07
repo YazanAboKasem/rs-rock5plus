@@ -36,6 +36,14 @@ NMEA_SILENCE_SECONDS = 30
 # A fix older than this is not reported, so a lost fix doesn't keep sending the
 # last position to the dashboard as if it were current.
 FIX_MAX_AGE_SECONDS = 30
+# NMEA arriving (engine on) but no position fix for this long: restart the
+# engine (AT+QGPSEND, AT+QGPS=1), then again every this many seconds while
+# there is still no fix. On some boots the engine runs but never tracks a GPS
+# satellite until it is restarted (q8b2 2026-12-07: 1.5 h without a fix in the
+# open, fix 3 min after a restart). The restart is warm (almanac/ephemeris are
+# kept) and does not touch the internet connection.
+NOFIX_RESTART_SECONDS = 300
+_GNSS_RESTART = "/usr/local/lib/roadshield/gps-restart.py"
 
 _REPAIR_MARKER = os.path.expanduser("~/.roadshield/gps_repair_boot")
 
@@ -93,6 +101,37 @@ def repair_modem_gps() -> None:
             "GPS repair failed (exit %d): %s — run `sudo ./provision-device.sh` once on this device",
             result.returncode, (result.stderr or result.stdout).strip()[-300:],
         )
+
+
+_restart_missing_logged = False
+
+
+def restart_gnss_engine(no_fix_for: float) -> None:
+    """Warm-restart the modem's GNSS engine through the root-owned
+    gps-restart.py (ModemManager holds the AT ports; root can still open
+    them). Installed with its sudo rule by provision-device.sh."""
+    global _restart_missing_logged
+    mins = int(no_fix_for // 60)
+    if not os.path.exists(_GNSS_RESTART):
+        if not _restart_missing_logged:
+            log.warning("No GPS fix for %d min, but %s is not installed — run provision-device.sh", mins, _GNSS_RESTART)
+            _restart_missing_logged = True
+        return
+    try:
+        r = subprocess.run(["sudo", "-n", "/usr/bin/python3", _GNSS_RESTART],
+                           capture_output=True, text=True, timeout=60)
+        out = (r.stdout or r.stderr).strip()[-200:]
+    except Exception as e:
+        r, out = None, str(e)
+    ok = r is not None and r.returncode == 0
+    (log.info if ok else log.warning)("No GPS fix for %d min — GNSS engine restart %s: %s",
+                                      mins, "done" if ok else "FAILED", out)
+    try:
+        import events
+        events.log("GPS", f"no fix for {mins} min (NMEA arriving) — GNSS engine restarted"
+                   + ("" if ok else f" FAILED: {out}"))
+    except Exception:
+        pass
 
 
 def _enable_via_modemmanager(retries: int, delay: float) -> bool:
@@ -291,7 +330,8 @@ class GpsReader(threading.Thread):
     and keeps the latest GPS position updated.
     """
 
-    def __init__(self, port: str = "/dev/ttyTHS1", baudrate: int = 9600, on_open=None, on_silence=None):
+    def __init__(self, port: str = "/dev/ttyTHS1", baudrate: int = 9600, on_open=None, on_silence=None,
+                 on_nofix=None):
         """
         port may be a glob (e.g. /dev/serial/by-id/usb-Quectel_*-if01-port0);
         it is re-resolved on every (re)open so a swapped modem with a different
@@ -300,6 +340,9 @@ class GpsReader(threading.Thread):
         a modem's GNSS engine, which turns off whenever the modem resets.
         on_silence, if given, is called when the port stays completely silent
         for NMEA_SILENCE_SECONDS (engine off), before the port is reopened.
+        on_nofix(seconds), if given, is called when NMEA keeps arriving but
+        there has been no position fix for NOFIX_RESTART_SECONDS, and again
+        every NOFIX_RESTART_SECONDS while the fix is still missing.
         """
         super().__init__()
         self.daemon = True
@@ -307,6 +350,7 @@ class GpsReader(threading.Thread):
         self.baudrate = baudrate
         self.on_open = on_open
         self.on_silence = on_silence
+        self.on_nofix = on_nofix
         self.running = False
 
         self._latitude = None
@@ -354,6 +398,9 @@ class GpsReader(threading.Thread):
         ) as ser:
             log.info("GPS serial port opened: %s", port)
             last_data = time.time()
+            # monotonic: the system clock jumps hours at boot (NTP after a
+            # stale saved time), which must not look like a long fix gap
+            last_fix = last_check = time.monotonic()
 
             while self.running:
                 try:
@@ -370,6 +417,14 @@ class GpsReader(threading.Thread):
                     continue
                 last_data = time.time()
 
+                now = time.monotonic()
+                if self.on_nofix and now - last_check > NOFIX_RESTART_SECONDS:
+                    try:
+                        self.on_nofix(now - last_fix)
+                    except Exception as e:
+                        log.error("GPS no-fix handler failed: %s", e)
+                    last_check = time.monotonic()
+
                 # Parse GGA sentences
                 if line.startswith('$GNGGA') or line.startswith('$GPGGA'):
                     result = parse_gngga(line)
@@ -381,6 +436,7 @@ class GpsReader(threading.Thread):
                             self._satellites = result.get('satellites', 0)
                             self._fix_quality = result.get('fix_quality', 0)
                             self._last_update = time.time()
+                        last_fix = last_check = time.monotonic()
 
                         log.debug(
                             "GPS fix: %.7f, %.7f (alt=%.1f, sats=%d)",

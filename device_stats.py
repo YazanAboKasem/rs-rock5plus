@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 import requests
 
 from device_identity import get_device_id
-from gps_service import GpsReader, enable_modem_gps, repair_modem_gps
+from gps_service import GpsReader, enable_modem_gps, repair_modem_gps, restart_gnss_engine
 
 try:
     import psutil
@@ -88,7 +88,10 @@ if GPS_PORT:
     on_open = (lambda: enable_modem_gps(GPS_AT_PORT, GPS_AT_BAUD)) if GPS_AT_PORT else None
     # If the engine still stays off (no NMEA at all), fix the modem config once.
     on_silence = repair_modem_gps if GPS_AT_PORT else None
-    GPS_READER = GpsReader(GPS_PORT, GPS_BAUD, on_open=on_open, on_silence=on_silence)
+    # NMEA arriving but no fix for 5 min: warm-restart the engine, every 5 min.
+    on_nofix = restart_gnss_engine if GPS_AT_PORT else None
+    GPS_READER = GpsReader(GPS_PORT, GPS_BAUD, on_open=on_open, on_silence=on_silence,
+                           on_nofix=on_nofix)
     GPS_READER.start()
 
 # ─── Logging ────────────────────────────────────────────────────────────────

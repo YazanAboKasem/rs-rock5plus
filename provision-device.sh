@@ -29,12 +29,14 @@ fi
 # ── 1. sudoers ───────────────────────────────────────────────────────────────
 install -d -m 755 -o root -g root /usr/local/lib/roadshield
 install -m 755 -o root -g root "$SCRIPT_DIR/fix-modem-gps.py" /usr/local/lib/roadshield/fix-modem-gps.py
+install -m 755 -o root -g root "$SCRIPT_DIR/gps-restart.py" /usr/local/lib/roadshield/gps-restart.py
 TMP=$(mktemp)
 cat > "$TMP" <<EOF
 # RoadShield device agent — installed by provision-device.sh
 $SERVICE_USER ALL=(root) NOPASSWD: /usr/bin/systemctl restart roadshield-surveillance.service
 $SERVICE_USER ALL=(root) NOPASSWD: /usr/sbin/reboot
 $SERVICE_USER ALL=(root) NOPASSWD: /usr/bin/python3 /usr/local/lib/roadshield/fix-modem-gps.py
+$SERVICE_USER ALL=(root) NOPASSWD: /usr/bin/python3 /usr/local/lib/roadshield/gps-restart.py
 EOF
 visudo -cf "$TMP" >/dev/null
 install -m 440 -o root -g root "$TMP" /etc/sudoers.d/roadshield
