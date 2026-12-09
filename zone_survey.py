@@ -306,6 +306,9 @@ class Watcher:
             for o in boards[:cfg["max_targets"]]:
                 b = o["box"]
                 targets.append((o["label"], (b[0] + b[2]) / 2 / W, (b[1] + b[3]) / 2 / H, (b[2] - b[0]) / W))
+            own = [o["box"] for o in res.get("objects", []) if o.get("label") == "tma_truck"]
+            targets = [t for t in targets if not any(b[0] <= t[1] * W <= b[2] and b[1] <= t[2] * H <= b[3] for b in own)
+                       and t[2] < 0.85]   # not on our own truck (its sign rack), not the bottom strip
             kept = []
             for t in targets:            # one shot for points that sit together
                 if all(abs(t[1] - k[1]) > 0.03 or abs(t[2] - k[2]) > 0.03 for k in kept):
