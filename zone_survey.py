@@ -153,6 +153,33 @@ def draw(jpeg: bytes, res: dict) -> bytes | None:
         c = colours.get(o.get("label"), (200, 200, 200))
         cv2.rectangle(img, (b[0], b[1]), (b[2], b[3]), c, t)
         cv2.putText(img, o.get("label", ""), (b[0], max(15, b[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * t, c, t)
+    np = dc.np
+    line_col = {"solid_white": (255, 255, 255), "dashed_white": (220, 220, 220), "solid_yellow": (0, 215, 255),
+                "dashed_yellow": (0, 180, 230), "temporary": (0, 120, 255), "road_edge": (160, 160, 160),
+                "barrier_line": (0, 0, 255)}
+    for l in res.get("lane_lines", []):
+        pts = [p for p in l.get("points", []) if len(p) == 2]
+        if len(pts) >= 2:
+            c = line_col.get(l.get("type"), (200, 200, 200))
+            if l.get("type", "").startswith("dashed"):
+                for a, b in zip(pts, pts[1:]):        # dashed: draw every other tenth of each segment
+                    for i in range(0, 10, 2):
+                        p1 = (int(a[0] + (b[0] - a[0]) * i / 10), int(a[1] + (b[1] - a[1]) * i / 10))
+                        p2 = (int(a[0] + (b[0] - a[0]) * (i + 1) / 10), int(a[1] + (b[1] - a[1]) * (i + 1) / 10))
+                        cv2.line(img, p1, p2, c, t)
+            else:
+                cv2.polylines(img, [np.array(pts, dtype=np.int32)], False, c, t)
+    lane_col = {"open": (0, 255, 0), "closed": (0, 0, 255), "shoulder": (180, 180, 180), "partly_closed": (0, 165, 255)}
+    for ln in res.get("lanes", []):
+        pts = [p for p in ln.get("centre", []) if len(p) == 2]
+        if not pts:
+            continue
+        c = lane_col.get(ln.get("status"), (200, 200, 200))
+        if len(pts) >= 2:
+            cv2.polylines(img, [np.array(pts, dtype=np.int32)], False, c, max(1, t // 2))
+        x, y = pts[0]
+        lbl = f"L{ln.get('index')} {ln.get('status', '')}" + {"towards_camera": " v", "away_from_camera": " ^"}.get(ln.get("direction"), "")
+        cv2.putText(img, lbl, (x - 20 * t, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * t, c, t)
     for k, c in (("taper_start", (0, 0, 255)), ("zone_end", (255, 0, 0)), ("next_aim", (0, 255, 255))):
         p = res.get(k) or {}
         if p.get("visible"):
