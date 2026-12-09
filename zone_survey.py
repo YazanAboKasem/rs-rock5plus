@@ -43,6 +43,7 @@ import logging
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -104,6 +105,80 @@ def settings() -> dict:
     return s
 
 
+class Budget:
+    """The server's daily cost cap. When it is reached (HTTP 429) surveys stop
+    until the cap resets (00:00 UTC) and the old automatic collector
+    (data_collector.py, colour-based cone patrols) runs instead; at the reset
+    it is stopped again and surveys resume."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.until = 0.0
+        self.proc = None
+
+    def capped(self) -> bool:
+        return time.time() < self.until
+
+    def hit(self, reset_ts: float | None):
+        with self.lock:
+            if self.capped():
+                return
+            now = dt.datetime.now(dt.timezone.utc)
+            nxt = (now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            self.until = float(reset_ts) if reset_ts and float(reset_ts) > time.time() else nxt.timestamp()
+            log.warning("Daily cost cap reached — surveys paused until %s UTC; starting data_collector.py",
+                        dt.datetime.fromtimestamp(self.until, dt.timezone.utc).strftime("%Y-%m-%d %H:%M"))
+            self._start_collector()
+
+    @staticmethod
+    def _collector_running() -> bool:
+        for pid in os.listdir("/proc"):
+            if pid.isdigit() and int(pid) != os.getpid():
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        argv = f.read().split(b"\0")
+                    # a python process whose script is data_collector.py (not a shell whose command text mentions it)
+                    if b"python" in os.path.basename(argv[0]) and any(a.endswith(b"data_collector.py") for a in argv[1:3]):
+                        return True
+                except OSError:
+                    pass
+        return False
+
+    def _start_collector(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        if self._collector_running():
+            log.info("data_collector.py already running (started by the launcher)")
+            return
+        try:
+            self.proc = subprocess.Popen([sys.executable, os.path.join(SCRIPT_DIR, "data_collector.py")], cwd=SCRIPT_DIR,
+                                         stdout=open("/tmp/data-collector.log", "a"), stderr=subprocess.STDOUT)
+            log.info("data_collector.py started (pid %d)", self.proc.pid)
+        except OSError as e:
+            log.error("cannot start data_collector.py: %s", e)
+
+    def stop_collector(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()                 # the collector puts the PTZ back on SIGTERM
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            log.info("data_collector.py stopped")
+        self.proc = None
+
+    def tick(self):
+        """Called every second from main(): at the reset, stop the collector and survey again."""
+        with self.lock:
+            if self.until and not self.capped():
+                self.until = 0.0
+                log.info("Daily cost cap reset — stopping data_collector.py, surveys resume")
+                self.stop_collector()
+
+
+BUDGET = Budget()
+
+
 class Api:
     def __init__(self, url: str, token: str, device: str):
         self.url = url.rstrip("/")
@@ -123,6 +198,8 @@ class Api:
                          d.get("cost_usd", 0), d.get("spent_today_usd"), d.get("cap_usd"))
                 return d["result"]
             log.warning("analyze HTTP %s: %s", r.status_code, str(d.get("error", d))[:200])
+            if r.status_code == 429:
+                BUDGET.hit(d.get("reset_at"))
         except (requests.RequestException, ValueError) as e:
             log.warning("analyze failed: %s", e)
         return None
@@ -250,6 +327,10 @@ class OperatorTookOver(Exception):
     pass
 
 
+class CapReached(Exception):
+    pass
+
+
 class Watcher:
     """Per camera: stopped? new scene? → survey."""
 
@@ -297,6 +378,8 @@ class Watcher:
 
     def shoot(self, sv: Survey, what: str, zoom: float, pos, context: str, since: float):
         self.check_operator(since)
+        if BUDGET.capped():
+            raise CapReached()
         jpeg = self.cam.snapshot(dc.PTZ_CHANNEL)
         if not jpeg:
             return None
@@ -406,6 +489,8 @@ class Watcher:
                 shots += 1
                 steps += 1
                 follow_from = (nr, npos, zoom) if nr else None
+        except CapReached:
+            reason = "daily cost cap reached — data_collector.py takes over"
         except OperatorTookOver:
             reason = "operator took over the PTZ"
             start_pos = None          # leave the lens to the operator
@@ -421,6 +506,9 @@ class Watcher:
 
     # ── watching ──
     def tick(self, cfg):
+        if BUDGET.capped():          # the collector has the cameras until the cap resets
+            self.thumbs, self.diffs, self.changed = [], [], 0
+            return
         if not self.cam.detect_layout():
             return
         jpeg = self.cam.snapshot(self.cam.fixed_channel)
@@ -575,7 +663,9 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     while running and any(t.is_alive() for t in threads):
+        BUDGET.tick()
         time.sleep(1)
+    BUDGET.stop_collector()
     return 0
 
 
