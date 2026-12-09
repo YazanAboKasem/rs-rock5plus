@@ -71,14 +71,14 @@ DEFAULTS = {
     "bg_frames": 5,              # per-pixel median over this many still frames = the scene without traffic
     "change_pixel": 25,          # a background pixel this different (0..255) has changed
     "change_pct": 1.5,           # % of pixels changed = new scene ("even a small change")
-    "change_confirm": 2,         # looks in a row that agree it changed
-    "min_resurvey": 120,         # s between surveys of one camera
-    "max_per_day": 40,           # surveys per camera per day
+    "change_confirm": 3,         # looks in a row that agree it changed
+    "min_resurvey": 600,         # s between surveys of one camera (cost: was 120)
+    "max_per_day": 25,           # surveys per camera per day
     "retry_after_fail": 900,     # s before trying again when the server could not analyse
     "operator_backoff": 900,     # s without surveys after a dashboard PTZ move
-    "max_zoom_shots": 8,         # zoom frames per survey (each one is a Claude call, ~$0.04)
-    "max_follow": 4,             #   of which following a long diversion
-    "max_targets": 4,            # signs/arrow boards aimed at besides taper start/end
+    "max_zoom_shots": 4,         # zoom frames per survey (each one is a Claude call, ~$0.06)
+    "max_follow": 2,             #   of which following a long diversion
+    "max_targets": 2,            # signs/arrow boards aimed at besides taper start/end
     "target_fill": 0.3,          # zoom so a target box is this share of the frame width
     "point_zoom": 6,             # zoom for a point with no box (taper start, zone end)
     "min_zoom": 2, "max_zoom": 20,
