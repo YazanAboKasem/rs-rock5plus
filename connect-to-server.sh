@@ -62,6 +62,7 @@ CAMERA_CTRL_PID=""
 REC_CLEANUP_PID=""
 DEVICE_STATS_PID=""
 COLLECTOR_PID=""
+SURVEY_PID=""
 RELAY_PID=""
 
 # ─── Colors ───────────────────────────────────────────────────────────────────
@@ -127,6 +128,7 @@ cleanup() {
     clear_tunnel
     [[ -n "$RELAY_PID" ]] && kill "$RELAY_PID" 2>/dev/null && log "relay_tunnel.py متوقف."
     [[ -n "$COLLECTOR_PID" ]] && kill "$COLLECTOR_PID" 2>/dev/null && log "data_collector.py متوقف."
+    [[ -n "$SURVEY_PID" ]] && kill "$SURVEY_PID" 2>/dev/null && log "zone_survey.py متوقف."
     [[ -n "$DEVICE_STATS_PID" ]] && kill "$DEVICE_STATS_PID" 2>/dev/null && log "device_stats.py متوقف."
     [[ -n "$REC_CLEANUP_PID" ]] && kill "$REC_CLEANUP_PID" 2>/dev/null && log "recording-cleanup.py متوقف."
     [[ -n "$CAMERA_CTRL_PID" ]] && kill "$CAMERA_CTRL_PID" 2>/dev/null && log "camera-control.py متوقف."
@@ -235,10 +237,22 @@ fi
 echo ""
 
 # ─── 1b2. Start data_collector.py (training images, stored locally) ──────────
-if command -v python3 &>/dev/null && [[ -f "data_collector.py" ]]; then
+# Paused (user request 2026-12-09) until the end of 2026-12-10 UAE time while
+# zone_survey.py drives the zoom lenses; it starts again by itself after that.
+COLLECTOR_PAUSED_UNTIL="2026-12-11T00:00:00+04:00"
+if [[ "$(date +%s)" -lt "$(date -d "$COLLECTOR_PAUSED_UNTIL" +%s 2>/dev/null || echo 0)" ]]; then
+    log "data_collector.py موقوف مؤقتاً حتى $COLLECTOR_PAUSED_UNTIL (المسح عند التوقف يعمل بدلاً منه)."
+elif command -v python3 &>/dev/null && [[ -f "data_collector.py" ]]; then
     log "تشغيل data_collector.py (جمع صور التدريب)..."
     python3 data_collector.py > /tmp/data-collector.log 2>&1 &
     COLLECTOR_PID=$!
+fi
+
+# ─── 1b3. Start zone_survey.py (work-zone survey whenever the car stops) ─────
+if command -v python3 &>/dev/null && [[ -f "zone_survey.py" ]]; then
+    log "تشغيل zone_survey.py (مسح التحويلة عند التوقف)..."
+    python3 zone_survey.py --url="$LARAVEL_URL" --token="$SURVEILLANCE_TOKEN" --server-name="$SERVER_ID" > /tmp/zone-survey.log 2>&1 &
+    SURVEY_PID=$!
 fi
 
 # ─── 1c. Start recording-cleanup.py (recording disk management) ──────────────
