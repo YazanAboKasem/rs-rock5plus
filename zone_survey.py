@@ -136,6 +136,9 @@ def thumb(jpeg: bytes, size):
     return dc.cv2.resize(g, tuple(size), interpolation=dc.cv2.INTER_AREA).astype("int16")
 
 
+DANGER_FLAGS = ("vehicle_inside_zone", "worker_outside_zone", "fallen", "out_of_line", "no_vest", "no_helmet", "unlit")
+
+
 def draw(jpeg: bytes, res: dict) -> bytes | None:
     """The frame with the tags drawn on it (for people looking at the QNAP folder)."""
     if not dc.load_image_libs():
@@ -144,7 +147,7 @@ def draw(jpeg: bytes, res: dict) -> bytes | None:
     if img is None:
         return None
     cv2 = dc.cv2
-    colours = {"cone": (0, 140, 255), "drum": (0, 100, 255), "delineator": (0, 200, 255), "barrier": (255, 255, 255),
+    colours = {"light_pole": (255, 178, 127), "cone": (0, 140, 255), "drum": (0, 100, 255), "delineator": (0, 200, 255), "barrier": (255, 255, 255),
                "arrow_board": (0, 255, 255), "sign": (255, 255, 0), "worker": (0, 255, 0), "work_vehicle": (255, 0, 255),
                "tma_truck": (128, 128, 128), "other_vehicle": (0, 0, 255)}
     t = max(2, img.shape[1] // 900)
@@ -152,9 +155,14 @@ def draw(jpeg: bytes, res: dict) -> bytes | None:
         b = o.get("box") or []
         if len(b) != 4:
             continue
-        c = colours.get(o.get("label"), (200, 200, 200))
-        cv2.rectangle(img, (b[0], b[1]), (b[2], b[3]), c, t)
-        cv2.putText(img, o.get("label", ""), (b[0], max(15, b[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * t, c, t)
+        flags = [f for f in o.get("flags", []) if f != "lit"]
+        bad = any(f in DANGER_FLAGS for f in flags)
+        c = (68, 23, 255) if bad else colours.get(o.get("label"), (200, 200, 200))
+        cv2.rectangle(img, (b[0], b[1]), (b[2], b[3]), c, t * 2 if bad else t)
+        txt = o.get("label", "") + (f' "{o["text"]}"' if o.get("text") else "") + (" ! " + ",".join(flags) if flags else "")
+        cv2.putText(img, txt, (b[0], max(15, b[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * t, c, t)
+    for i, a in enumerate(res.get("alerts", [])[:6]):
+        cv2.putText(img, "! " + a[:90], (10, 60 + i * 22 * t), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * t, (82, 82, 255), t)
     np = dc.np
     line_col = {"solid_white": (255, 255, 255), "dashed_white": (220, 220, 220), "solid_yellow": (0, 215, 255),
                 "dashed_yellow": (0, 180, 230), "temporary": (0, 120, 255), "road_edge": (160, 160, 160),
@@ -330,6 +338,12 @@ class Watcher:
                 p = res.get(k) or {}
                 if p.get("visible"):
                     targets.append((k, p["x"] / W, p["y"] / H, None))
+            # safety first: an intruding vehicle / a worker outside the protected area gets the zoom before anything else
+            for o in res.get("objects", []):
+                if {"vehicle_inside_zone", "worker_outside_zone"} & set(o.get("flags", [])) and len(o.get("box", [])) == 4:
+                    b = o["box"]
+                    targets.insert(0, ("intrusion" if "vehicle_inside_zone" in o["flags"] else "worker_outside",
+                                       (b[0] + b[2]) / 2 / W, (b[1] + b[3]) / 2 / H, (b[2] - b[0]) / W))
             boards = sorted([o for o in res.get("objects", []) if o.get("label") in ("arrow_board", "sign", "worker", "work_vehicle")],
                             key=lambda o: -(o["box"][2] - o["box"][0]) * (o["box"][3] - o["box"][1]))
             for o in boards[:cfg["max_targets"]]:
