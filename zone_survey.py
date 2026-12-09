@@ -29,7 +29,8 @@ For every camera on the car:
 Every frame, its JSON and a copy with the tags drawn are kept in
     ~/rs-rock5plus/survey/<date>/<HHMMSS>_cam<octet>/
 and uploaded (server → QNAP) to
-    /share/Recordings/WorkZone-Survey/<date>/<vehicle>/
+    /share/Recordings/WorkZone-Survey/<date>/<vehicle>/          clean frame + JSON (training)
+    /share/Recordings/WorkZone-Survey-Preview/<date>/<vehicle>/  *_tagged.jpg (people only)
 named <vehicle>_<car>_<HHMMSS>-cam<octet>_<NN>_<what>.{jpg,json}.
 
 Settings: ~/.roadshield/zone_survey.json, e.g. {"enabled": false}.
@@ -58,7 +59,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SURVEY_DIR = os.path.join(SCRIPT_DIR, "survey")
 SETTINGS_JSON = os.path.expanduser("~/.roadshield/zone_survey.json")
 UPLOADED_JSON = os.path.expanduser("~/.roadshield/survey_uploaded.json")
-REMOTE_DIR = "WorkZone-Survey"      # RecordingUploadController::SURVEY_DIR
+REMOTE_DIR = "WorkZone-Survey"      # RecordingUploadController::SURVEY_DIR — clean frames + JSON (training)
+PREVIEW_DIR = "WorkZone-Survey-Preview"   # ::SURVEY_PREVIEW_DIR — the same frames with the tags drawn (people only)
 
 DEFAULTS = {
     "enabled": True,
@@ -512,7 +514,8 @@ class Uploader(threading.Thread):
                     with open(os.path.join(SURVEY_DIR, rel), "rb") as f:
                         body = f.read()
                     r = s.post(self.url, timeout=120, files={"file": (name, body, "application/octet-stream")},
-                               data={"jetson_name": self.server_id, "relative_path": f"{REMOTE_DIR}/{date}/{name}"})
+                               data={"jetson_name": self.server_id,
+                                     "relative_path": f"{PREVIEW_DIR if fn.endswith('_tagged.jpg') else REMOTE_DIR}/{date}/{name}"})
                     if r.status_code == 200 and r.json().get("success"):
                         self.done.add(rel)
                         self.save()
