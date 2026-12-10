@@ -236,13 +236,12 @@ else
 fi
 echo ""
 
-# ─── 1b2. Start data_collector.py (training images, stored locally) ──────────
-# Paused (user request 2026-12-09) until the end of 2026-12-10 UAE time while
-# zone_survey.py drives the zoom lenses; it starts again by itself after that.
-COLLECTOR_PAUSED_UNTIL="2026-12-11T00:00:00+04:00"
-if [[ "$(date +%s)" -lt "$(date -d "$COLLECTOR_PAUSED_UNTIL" +%s 2>/dev/null || echo 0)" ]]; then
-    log "data_collector.py موقوف مؤقتاً حتى $COLLECTOR_PAUSED_UNTIL (المسح عند التوقف يعمل بدلاً منه)."
-elif command -v python3 &>/dev/null && [[ -f "data_collector.py" ]]; then
+# ─── 1b2. data_collector.py (old automatic collector) ───────────────────────
+# Since 2026-12-10 zone_survey.py starts/stops it itself, following the
+# dashboard switch (Zone Survey → Settings → "Old automatic collector"), and
+# pauses it while a survey drives a zoom lens. Started here only when
+# zone_survey.py is missing.
+if [[ ! -f "zone_survey.py" ]] && command -v python3 &>/dev/null && [[ -f "data_collector.py" ]]; then
     log "تشغيل data_collector.py (جمع صور التدريب)..."
     python3 data_collector.py > /tmp/data-collector.log 2>&1 &
     COLLECTOR_PID=$!
@@ -250,7 +249,7 @@ fi
 
 # ─── 1b3. Start zone_survey.py (work-zone survey whenever the car stops) ─────
 if command -v python3 &>/dev/null && [[ -f "zone_survey.py" ]]; then
-    log "تشغيل zone_survey.py (مسح التحويلة عند التوقف)..."
+    log "تشغيل zone_survey.py (مسح التحويلة عند التوقف + الكاشف القديم حسب إعدادات اللوحة)..."
     python3 zone_survey.py --url="$LARAVEL_URL" --token="$SURVEILLANCE_TOKEN" --server-name="$SERVER_ID" > /tmp/zone-survey.log 2>&1 &
     SURVEY_PID=$!
 fi

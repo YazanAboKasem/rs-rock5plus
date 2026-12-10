@@ -33,7 +33,14 @@ and uploaded (server → QNAP) to
     /share/Recordings/WorkZone-Survey-Preview/<date>/<vehicle>/  *_tagged.jpg (people only)
 named <vehicle>_<car>_<HHMMSS>-cam<octet>_<NN>_<what>.{jpg,json}.
 
-Settings: ~/.roadshield/zone_survey.json, e.g. {"enabled": false}.
+Switches (dashboard → Zone Survey → Settings, read every minute; class Mode):
+Claude tagger on/off, old collector (data_collector.py, run from here) on/off.
+Tagging runs on the server with Claude on the admin's subscription: the frame
+is queued (async=1) and the car polls /zone-survey/result/<job>.
+A frame showing this truck's TMA raised (tma_state "closed") is tagged
+tma_closed only and every camera of the car waits 5 minutes.
+
+Local settings: ~/.roadshield/zone_survey.json, e.g. {"enabled": false}.
 """
 import argparse
 import datetime as dt
@@ -105,33 +112,91 @@ def settings() -> dict:
     return s
 
 
-class Budget:
-    """The server's daily cost cap. When it is reached (HTTP 429) surveys stop
-    until the cap resets (00:00 UTC) and the old automatic collector
-    (data_collector.py, colour-based cone patrols) runs instead; at the reset
-    it is stopped again and surveys resume."""
+class Mode:
+    """What runs on this car — the dashboard's Zone Survey Settings page
+    (GET /api/surveillance/zone-survey/settings, read every minute):
+
+      claude_enabled     surveys when a camera stops (frames tagged by Claude on the server)
+      collector_enabled  the old automatic collector, data_collector.py (started/stopped here;
+                         paused with SIGSTOP while a survey drives a zoom lens)
+
+    Surveys also wait while the server says the tagger is capped / out of
+    subscription usage (HTTP 429 with reset_at), and for tma_closed_pause_s
+    (5 min) after a frame shows this truck's TMA raised (closed) — on every
+    camera of the car."""
+
+    CACHE = os.path.expanduser("~/.roadshield/zone_survey_mode.json")
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.until = 0.0
+        self.claude = False
+        self.collector = None          # unknown until the first answer (or the cached one)
+        self.tma_pause = 300
+        self.until = 0.0               # server said: no tagging before this
+        self.why = ""
+        self.tma_until = 0.0
         self.proc = None
+        self.stopped = 0               # surveys holding the collector paused
+        self.last_fetch = 0.0
+        self.started = time.time()
+        try:
+            with open(self.CACHE) as f:
+                c = json.load(f)
+            self.cached = (bool(c.get("claude_enabled")), bool(c.get("collector_enabled", True)))
+        except (OSError, ValueError):
+            self.cached = None
 
-    def capped(self) -> bool:
-        return time.time() < self.until
+    def surveys_allowed(self) -> bool:
+        now = time.time()
+        return self.claude and now >= self.until and now >= self.tma_until
 
-    def hit(self, reset_ts: float | None):
+    def hit(self, reset_ts, reason: str = ""):
+        """The server refused to tag (429): no surveys until reset_at."""
         with self.lock:
-            if self.capped():
-                return
-            now = dt.datetime.now(dt.timezone.utc)
-            nxt = (now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-            self.until = float(reset_ts) if reset_ts and float(reset_ts) > time.time() else nxt.timestamp()
-            log.warning("Daily cost cap reached — surveys paused until %s UTC; starting data_collector.py",
-                        dt.datetime.fromtimestamp(self.until, dt.timezone.utc).strftime("%Y-%m-%d %H:%M"))
-            self._start_collector()
+            until = float(reset_ts) if reset_ts and float(reset_ts) > time.time() else time.time() + 3600
+            if until > self.until + 60 or reason != self.why:
+                log.warning("Tagging unavailable (%s) — surveys wait until %s UTC", reason or "?",
+                            dt.datetime.fromtimestamp(until, dt.timezone.utc).strftime("%Y-%m-%d %H:%M"))
+            self.until, self.why = until, reason
 
+    def tma_closed(self, ip: str):
+        with self.lock:
+            if time.time() >= self.tma_until:
+                log.info("%s: TMA closed (raised) — all surveys on this car wait %d s", ip, self.tma_pause)
+            self.tma_until = time.time() + self.tma_pause
+
+    def apply(self, claude: bool, collector: bool):
+        if (claude, collector) != (self.claude, self.collector):
+            log.info("Settings: Claude tagger %s, old collector %s", "ON" if claude else "off", "ON" if collector else "off")
+        self.claude, self.collector = claude, collector
+
+    def fetch(self, api):
+        self.last_fetch = time.time()
+        try:
+            r = api.s.get(f"{api.url}/api/surveillance/zone-survey/settings", timeout=20)
+            d = r.json()
+            if r.status_code != 200 or not d.get("success"):
+                return
+        except (requests.RequestException, ValueError):
+            return
+        self.tma_pause = int(d.get("tma_closed_pause_s") or 300)
+        self.apply(bool(d.get("claude_enabled")), bool(d.get("collector_enabled")))
+        b = d.get("claude_blocked")
+        if b and b.get("reason") in ("cap", "usage", "disabled"):
+            self.hit(b.get("reset_at"), b.get("reason"))
+        elif not b and self.why in ("cap", "usage", "disabled") and self.until > time.time():
+            self.until, self.why = 0.0, ""          # lifted on the dashboard: survey again now
+            log.info("Tagging available again")
+        try:
+            write(self.CACHE, json.dumps({"claude_enabled": self.claude, "collector_enabled": self.collector}).encode())
+        except OSError:
+            pass
+
+    # ── the old collector ──
     @staticmethod
-    def _collector_running() -> bool:
+    def _foreign_collector() -> list[int]:
+        """data_collector.py processes not started by us (e.g. by an older launcher)."""
+        pids = []
         for pid in os.listdir("/proc"):
             if pid.isdigit() and int(pid) != os.getpid():
                 try:
@@ -139,17 +204,19 @@ class Budget:
                         argv = f.read().split(b"\0")
                     # a python process whose script is data_collector.py (not a shell whose command text mentions it)
                     if b"python" in os.path.basename(argv[0]) and any(a.endswith(b"data_collector.py") for a in argv[1:3]):
-                        return True
+                        pids.append(int(pid))
                 except OSError:
                     pass
-        return False
+        return pids
 
-    def _start_collector(self):
-        if self.proc and self.proc.poll() is None:
+    def _collector_alive(self) -> bool:
+        return bool(self.proc and self.proc.poll() is None)
+
+    def start_collector(self):
+        if self._collector_alive():
             return
-        if self._collector_running():
-            log.info("data_collector.py already running (started by the launcher)")
-            return
+        if self._foreign_collector():
+            return                                  # someone else runs it; leave it alone
         try:
             self.proc = subprocess.Popen([sys.executable, os.path.join(SCRIPT_DIR, "data_collector.py")], cwd=SCRIPT_DIR,
                                          stdout=open("/tmp/data-collector.log", "a"), stderr=subprocess.STDOUT)
@@ -158,7 +225,11 @@ class Budget:
             log.error("cannot start data_collector.py: %s", e)
 
     def stop_collector(self):
-        if self.proc and self.proc.poll() is None:
+        if self._collector_alive():
+            try:
+                self.proc.send_signal(signal.SIGCONT)
+            except OSError:
+                pass
             self.proc.terminate()                 # the collector puts the PTZ back on SIGTERM
             try:
                 self.proc.wait(timeout=30)
@@ -166,17 +237,51 @@ class Budget:
                 self.proc.kill()
             log.info("data_collector.py stopped")
         self.proc = None
+        for pid in self._foreign_collector():      # switched off on the dashboard: also one an old launcher started
+            if self.collector is False:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    log.info("data_collector.py (pid %d, not ours) stopped", pid)
+                except OSError:
+                    pass
 
-    def tick(self):
-        """Called every second from main(): at the reset, stop the collector and survey again."""
+    def hold_collector(self):
+        """A survey is about to move a zoom lens: freeze the collector's PTZ patrols."""
         with self.lock:
-            if self.until and not self.capped():
-                self.until = 0.0
-                log.info("Daily cost cap reset — stopping data_collector.py, surveys resume")
-                self.stop_collector()
+            self.stopped += 1
+            if self.stopped == 1 and self._collector_alive():
+                try:
+                    self.proc.send_signal(signal.SIGSTOP)
+                    log.info("data_collector.py paused for the survey")
+                except OSError:
+                    pass
+
+    def release_collector(self):
+        with self.lock:
+            self.stopped = max(0, self.stopped - 1)
+            if self.stopped == 0 and self._collector_alive():
+                try:
+                    self.proc.send_signal(signal.SIGCONT)
+                    log.info("data_collector.py resumed")
+                except OSError:
+                    pass
+
+    def tick(self, api):
+        """Called every second from main()."""
+        if time.time() - self.last_fetch >= 60:
+            self.fetch(api)
+        if self.collector is None:
+            if self.cached and time.time() - self.started > 120:      # server unreachable: last known settings
+                self.apply(*self.cached)
+            else:
+                return
+        if self.collector:
+            self.start_collector()
+        elif self._collector_alive() or self._foreign_collector():
+            self.stop_collector()
 
 
-BUDGET = Budget()
+MODE = Mode()
 
 
 class Api:
@@ -187,19 +292,37 @@ class Api:
         self.s.headers.update({"Authorization": f"Bearer {token}", "Accept": "application/json"})
 
     def analyze(self, jpeg: bytes, lens: str, zoom: float = 1, context: str = "") -> dict | None:
+        """Queue the frame on the server (async=1) and poll for Claude's tags."""
         try:
-            r = self.s.post(f"{self.url}/api/surveillance/zone-survey/analyze", timeout=180,
+            r = self.s.post(f"{self.url}/api/surveillance/zone-survey/analyze", timeout=60,
                             files={"image": ("frame.jpg", jpeg, "image/jpeg")},
-                            data={"device_id": self.device, "lens": lens, "zoom": f"{zoom:g}", "context": context[:3900]})
+                            data={"device_id": self.device, "lens": lens, "zoom": f"{zoom:g}",
+                                  "context": context[:3900], "async": "1"})
             d = r.json()
-            if r.status_code == 200 and d.get("success"):
-                log.info("analyze %s %gx: work_zone=%s objects=%d $%.3f (today $%s/%s)", lens, zoom,
-                         d["result"].get("work_zone"), len(d["result"].get("objects", [])),
-                         d.get("cost_usd", 0), d.get("spent_today_usd"), d.get("cap_usd"))
-                return d["result"]
-            log.warning("analyze HTTP %s: %s", r.status_code, str(d.get("error", d))[:200])
             if r.status_code == 429:
-                BUDGET.hit(d.get("reset_at"))
+                log.warning("analyze refused: %s", str(d.get("error", d))[:200])
+                MODE.hit(d.get("reset_at"), d.get("reason", ""))
+                return None
+            if r.status_code != 202 or not d.get("job"):
+                log.warning("analyze HTTP %s: %s", r.status_code, str(d.get("error", d))[:200])
+                return None
+            job = d["job"]
+            deadline = time.time() + 420
+            while time.time() < deadline and running:
+                time.sleep(2)
+                r = self.s.get(f"{self.url}/api/surveillance/zone-survey/result/{job}", timeout=30)
+                if r.status_code == 202:
+                    continue
+                d = r.json()
+                if r.status_code == 200 and d.get("success"):
+                    res = d["result"]
+                    log.info("analyze %s %gx: tma=%s work_zone=%s objects=%d ~$%.3f (today ~$%s/%s)", lens, zoom,
+                             res.get("tma_state"), res.get("work_zone"), len(res.get("objects", [])),
+                             d.get("cost_usd", 0), d.get("spent_today_usd"), d.get("cap_usd"))
+                    return res
+                log.warning("analyze job %s HTTP %s: %s", job, r.status_code, str(d.get("error", d))[:200])
+                return None
+            log.warning("analyze job %s: no result in time", job)
         except (requests.RequestException, ValueError) as e:
             log.warning("analyze failed: %s", e)
         return None
@@ -226,7 +349,8 @@ def draw(jpeg: bytes, res: dict) -> bytes | None:
     cv2 = dc.cv2
     colours = {"light_pole": (255, 178, 127), "cone": (0, 140, 255), "drum": (0, 100, 255), "delineator": (0, 200, 255), "barrier": (255, 255, 255),
                "arrow_board": (0, 255, 255), "sign": (255, 255, 0), "worker": (0, 255, 0), "work_vehicle": (255, 0, 255),
-               "tma_truck": (128, 128, 128), "other_vehicle": (0, 0, 255)}
+               "tma_truck": (128, 128, 128), "other_vehicle": (0, 0, 255),
+               "tma_closed": (214, 43, 255)}
     t = max(2, img.shape[1] // 900)
     for o in res.get("objects", []):
         b = o.get("box") or []
@@ -307,6 +431,8 @@ class Survey:
         rec = {"file": name + ".jpg", "time": dt.datetime.now().isoformat(timespec="seconds"), "camera_ip": self.cam.ip,
                "lens": lens, "zoom": zoom, "ptz": pos, "what": what, "tags": res}
         write(os.path.join(self.folder, name + ".json"), json.dumps(rec, indent=1).encode())
+        if res and res.get("tma_state") == "closed":
+            MODE.tma_closed(self.cam.ip)          # the whole car waits (tma_closed_pause_s)
         if res:
             tagged = draw(jpeg, res)
             if tagged:
@@ -378,7 +504,7 @@ class Watcher:
 
     def shoot(self, sv: Survey, what: str, zoom: float, pos, context: str, since: float):
         self.check_operator(since)
-        if BUDGET.capped():
+        if not MODE.surveys_allowed():
             raise CapReached()
         jpeg = self.cam.snapshot(dc.PTZ_CHANNEL)
         if not jpeg:
@@ -391,10 +517,14 @@ class Watcher:
         reason = "done"
         start_pos = None
         res = None
+        held = False
         try:
             res = sv.frame(fixed_jpeg, "fixed", "fixed")
             if not res:
                 reason = "fixed frame not analysed"
+                return
+            if res.get("tma_state") == "closed":
+                reason = "TMA closed — nothing else looked for; surveys on this car wait"
                 return
             test_aim = os.environ.get("ZS_TEST_AIM")      # "u,v": exercise the zoom part with no work zone
             if test_aim:
@@ -411,6 +541,8 @@ class Watcher:
             if dc.last_operator_ptz(self.cam.keys) > since - cfg["operator_backoff"]:
                 reason = "operator using the PTZ — zoom part skipped"
                 return
+            MODE.hold_collector()                 # the old collector must not move the lenses meanwhile
+            held = True
             start_pos = self.cam.ptz_settled(timeout=6)
             W, H = res.get("image_size") or [2560, 1440]
             context = f"Fixed wide lens: {res.get('setup', '')}"
@@ -490,7 +622,7 @@ class Watcher:
                 steps += 1
                 follow_from = (nr, npos, zoom) if nr else None
         except CapReached:
-            reason = "daily cost cap reached — data_collector.py takes over"
+            reason = "tagging paused (TMA closed / cap / switched off)"
         except OperatorTookOver:
             reason = "operator took over the PTZ"
             start_pos = None          # leave the lens to the operator
@@ -500,13 +632,15 @@ class Watcher:
         finally:
             if start_pos:
                 self.cam.ptz_goto(start_pos["azimuth"], start_pos["elevation"], start_pos["absoluteZoom"])
+            if held:
+                MODE.release_collector()
             sv.close(reason)
             log.info("%s survey %s: %d frames — %s", self.cam.ip, os.path.basename(sv.folder), len(sv.frames), reason)
         return res is not None
 
     # ── watching ──
     def tick(self, cfg):
-        if BUDGET.capped():          # the collector has the cameras until the cap resets
+        if not MODE.surveys_allowed():   # switched off / capped / TMA closed: no frames, no tagging
             self.thumbs, self.diffs, self.changed = [], [], 0
             return
         if not self.cam.detect_layout():
@@ -647,6 +781,7 @@ def main():
     if a.once:
         dc.ensure_image_libs()
         w = Watcher(next(c for c in cams if c["ip"] == a.once), device, api)
+        MODE.claude = True
         w.cam.detect_layout()
         jpeg = w.cam.snapshot(w.cam.fixed_channel)
         return 0 if jpeg and w.survey(jpeg, settings()) else 1
@@ -663,9 +798,9 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     while running and any(t.is_alive() for t in threads):
-        BUDGET.tick()
+        MODE.tick(api)
         time.sleep(1)
-    BUDGET.stop_collector()
+    MODE.stop_collector()
     return 0
 
 
