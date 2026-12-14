@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -424,10 +425,12 @@ class Survey:
         self.started = now
 
     def frame(self, jpeg: bytes, lens: str, what: str, zoom: float = 1, pos=None, context: str = "") -> dict | None:
+        res = self.api.analyze(jpeg, "zoom" if lens == "zoom" else "fixed", zoom, context)
+        if not res:
+            return None                           # not analysed (tagger off / capped / failing) → nothing is kept
         self.n += 1
         name = f"{self.n:02d}_{what}"
         write(os.path.join(self.folder, name + ".jpg"), jpeg)
-        res = self.api.analyze(jpeg, "zoom" if lens == "zoom" else "fixed", zoom, context)
         rec = {"file": name + ".jpg", "time": dt.datetime.now().isoformat(timespec="seconds"), "camera_ip": self.cam.ip,
                "lens": lens, "zoom": zoom, "ptz": pos, "what": what, "tags": res}
         write(os.path.join(self.folder, name + ".json"), json.dumps(rec, indent=1).encode())
@@ -441,6 +444,9 @@ class Survey:
         return res
 
     def close(self, reason: str):
+        if not self.frames:                       # no analysed frame → no survey folder at all
+            shutil.rmtree(self.folder, ignore_errors=True)
+            return
         summary = {"camera_ip": self.cam.ip, "started": self.started.isoformat(timespec="seconds"),
                    "finished": dt.datetime.now().isoformat(timespec="seconds"), "reason": reason,
                    "frames": [{k: f[k] for k in ("file", "lens", "zoom", "what")} | {
