@@ -20,8 +20,13 @@ For every camera on the car:
      and send each zoom frame too. When the diversion runs on out of view (a
      long taper) follow it: the reply's next_aim point in the zoom frame
      turns into the next pan/tilt, step by step, up to max_follow frames.
-     The zoom lens then goes back where it was. A dashboard operator moving
-     the PTZ stops the survey at once (and blocks it for operator_backoff s).
+     The zoom lens then goes back where it was — or to Home (the dashboard's
+     ⌂ button: lens linkage to the fixed lens's centre, 1x) when a frame
+     showed only ground / nothing (view "ground" / "empty"). A dashboard
+     operator moving the PTZ stops the survey at once; the zoom part waits
+     only while someone is moving the lens (operator_quiet s since the last
+     move), there is no longer a 15-min block.
+     On start every zoom lens goes to Home.
   4. Watch the stopped scene: when it has really changed — even a little
      (cones moved, a sign added, the car moved a few metres) — and stays
      changed, survey again.
@@ -84,7 +89,9 @@ DEFAULTS = {
     "min_resurvey": 600,         # s between surveys of one camera (cost: was 120)
     "max_per_day": 25,           # surveys per camera per day
     "retry_after_fail": 900,     # s before trying again when the server could not analyse
-    "operator_backoff": 900,     # s without surveys after a dashboard PTZ move
+    "operator_quiet": 10,        # s since the last dashboard PTZ move = nobody is moving the lens
+    "operator_wait": 60,         # s to wait for that before skipping the zoom part
+    "home_on_start": True,       # zoom lens to Home when this starts (car/service start)
     "max_zoom_shots": 4,         # zoom frames per survey (each one is a Claude call, ~$0.06)
     "max_follow": 2,             #   of which following a long diversion
     "max_targets": 2,            # signs/arrow boards aimed at besides taper start/end
@@ -463,6 +470,10 @@ class CapReached(Exception):
     pass
 
 
+class UselessView(Exception):
+    """A frame showed only ground / nothing: stop and send the zoom lens Home."""
+
+
 class Watcher:
     """Per camera: stopped? new scene? → survey."""
 
@@ -493,6 +504,30 @@ class Watcher:
         if dc.last_operator_ptz(self.cam.keys) >= since:
             raise OperatorTookOver()
 
+    def operator_moving(self, cfg) -> bool:
+        return time.time() - dc.last_operator_ptz(self.cam.keys) < cfg["operator_quiet"]
+
+    def go_home(self, why: str) -> bool:
+        """The dashboard's Home (⌂, camera-control.py): zoom lens to the
+        fixed lens's centre with the camera's lens linkage, then 1x. Fallback:
+        the collector's saved road home (ptz_home_<ip>.json), then preset 1."""
+        ok = False
+        if self.cam.has_ptz and self.cam.link_aim(0.5, 0.5, flip_y=False):
+            pos = self.cam.ptz_settled(timeout=10)
+            if pos:
+                ok = self.cam.ptz_goto(pos["azimuth"], pos["elevation"], 10)
+        if not ok and self.cam.home:
+            ok = self.cam.ptz_goto(self.cam.home["azimuth"], self.cam.home["elevation"], 10)
+        if not ok:
+            try:
+                r = requests.put(f"http://{self.cam.ip}/ISAPI/PTZCtrl/channels/1/presets/1/goto",
+                                 auth=self.cam.auth, timeout=10)
+                ok = r.status_code in (200, 204)
+            except requests.RequestException:
+                pass
+        log.info("%s zoom lens → Home (%s): %s", self.cam.ip, why, "ok" if ok else "failed")
+        return ok
+
     def settle(self, zoom, cfg):
         time.sleep(cfg["settle_long_zoom"] if zoom >= 12 else cfg["settle"])
 
@@ -515,7 +550,10 @@ class Watcher:
         jpeg = self.cam.snapshot(dc.PTZ_CHANNEL)
         if not jpeg:
             return None
-        return sv.frame(jpeg, "zoom", what, zoom, pos, context)
+        r = sv.frame(jpeg, "zoom", what, zoom, pos, context)
+        if r and r.get("view") in ("ground", "empty"):
+            raise UselessView(f"zoom frame {what} shows {r['view']}")
+        return r
 
     # ── the survey ──
     def survey(self, fixed_jpeg: bytes, cfg):
@@ -524,6 +562,7 @@ class Watcher:
         start_pos = None
         res = None
         held = False
+        home = None          # reason to end at Home instead of where the lens was
         try:
             res = sv.frame(fixed_jpeg, "fixed", "fixed")
             if not res:
@@ -531,6 +570,11 @@ class Watcher:
                 return
             if res.get("tma_state") == "closed":
                 reason = "TMA closed — nothing else looked for; surveys on this car wait"
+                return
+            if res.get("view") in ("ground", "empty"):
+                reason = f"fixed frame shows {res['view']}"
+                if not self.operator_moving(cfg):
+                    home = reason
                 return
             test_aim = os.environ.get("ZS_TEST_AIM")      # "u,v": exercise the zoom part with no work zone
             if test_aim:
@@ -543,10 +587,13 @@ class Watcher:
             if not self.cam.has_ptz:
                 reason = "single-lens camera (no zoom lens)"
                 return
-            since = time.time()
-            if dc.last_operator_ptz(self.cam.keys) > since - cfg["operator_backoff"]:
-                reason = "operator using the PTZ — zoom part skipped"
+            t_end = time.time() + cfg["operator_wait"]
+            while self.operator_moving(cfg) and time.time() < t_end:
+                time.sleep(2)
+            if self.operator_moving(cfg):
+                reason = "operator moving the PTZ — zoom part skipped"
                 return
+            since = time.time()
             MODE.hold_collector()                 # the old collector must not move the lenses meanwhile
             held = True
             start_pos = self.cam.ptz_settled(timeout=6)
@@ -627,6 +674,9 @@ class Watcher:
                 shots += 1
                 steps += 1
                 follow_from = (nr, npos, zoom) if nr else None
+        except UselessView as e:
+            reason = str(e)
+            home = reason
         except CapReached:
             reason = "tagging paused (TMA closed / cap / switched off)"
         except OperatorTookOver:
@@ -636,7 +686,9 @@ class Watcher:
             log.exception("%s survey failed", self.cam.ip)
             reason = f"error: {e}"
         finally:
-            if start_pos:
+            if home and self.cam.has_ptz and dc.last_operator_ptz(self.cam.keys) < (since if start_pos else time.time() - cfg["operator_quiet"]):
+                self.go_home(home)
+            elif start_pos:
                 self.cam.ptz_goto(start_pos["azimuth"], start_pos["elevation"], start_pos["absoluteZoom"])
             if held:
                 MODE.release_collector()
@@ -695,8 +747,18 @@ class Watcher:
         self.thumbs, self.diffs = [], []     # look afresh after the survey
 
     def run(self):
+        homed = not settings()["home_on_start"]
+        t0 = time.time()
         while running:
             cfg = settings()
+            if not homed and time.time() - t0 < 600:      # cameras may still be booting: keep trying 10 min
+                try:
+                    if self.cam.detect_layout():
+                        homed = True
+                        if self.cam.has_ptz and not self.operator_moving(cfg):
+                            self.go_home("start")
+                except Exception:
+                    log.exception("%s home on start failed", self.cam.ip)
             if cfg["enabled"]:
                 try:
                     self.tick(cfg)
