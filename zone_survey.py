@@ -20,6 +20,10 @@ For every camera on the car:
      and send each zoom frame too. When the diversion runs on out of view (a
      long taper) follow it: the reply's next_aim point in the zoom frame
      turns into the next pan/tilt, step by step, up to max_follow frames.
+     Then a zoom ladder on the main target (taper start / next_aim / zone
+     end): zooms from zoom_ladder not taken yet, low → high up to 25x, each
+     frame re-centred on the target from the previous one, until the work
+     zone has min_zoom_shots zoom frames (training data at many scales).
      The zoom lens then goes back where it was — or to Home (the dashboard's
      ⌂ button: lens linkage to the fixed lens's centre, 1x) when a frame
      showed only ground / nothing (view "ground" / "empty"). A dashboard
@@ -92,12 +96,14 @@ DEFAULTS = {
     "operator_quiet": 10,        # s since the last dashboard PTZ move = nobody is moving the lens
     "operator_wait": 60,         # s to wait for that before skipping the zoom part
     "home_on_start": True,       # zoom lens to Home when this starts (car/service start)
-    "max_zoom_shots": 4,         # zoom frames per survey (each one is a Claude call, ~$0.06)
-    "max_follow": 2,             #   of which following a long diversion
+    "max_zoom_shots": 14,        # zoom frames per survey (each one is a Claude call, ~$0.08)
+    "min_zoom_shots": 10,        # a work zone gets at least this many zoom frames (training data):
+    "zoom_ladder": [2, 3, 4, 6, 8, 10, 12.5, 15, 18, 21, 25],   # the rest at these zooms, on the main target
+    "max_follow": 3,             #   of which following a long diversion
     "max_targets": 2,            # signs/arrow boards aimed at besides taper start/end
     "target_fill": 0.3,          # zoom so a target box is this share of the frame width
     "point_zoom": 6,             # zoom for a point with no box (taper start, zone end)
-    "min_zoom": 2, "max_zoom": 20,
+    "min_zoom": 2, "max_zoom": 25,
     "max_link_zoom": 8,          # the lens linkage is good to ~1–4°: aimed from the fixed frame, zoom no further
                                  # (following a diversion from a zoom frame may go up to max_zoom)
     "hfov_1x": 55.1, "zoom_fov_exponent": 0.85,
@@ -555,6 +561,52 @@ class Watcher:
             raise UselessView(f"zoom frame {what} shows {r['view']}")
         return r
 
+    def zoom_ladder(self, sv, res, kept, W, H, shots, context, cfg, since):
+        """Up to min_zoom_shots zoom frames: the main target at every zoom of
+        zoom_ladder not shot yet (±0.6), low → high, re-centred each step on
+        the target point the last frame returned."""
+        if shots >= cfg["min_zoom_shots"]:
+            return shots
+        key, u, v = None, None, None
+        for k in ("taper_start", "next_aim", "zone_end"):
+            p = res.get(k) or {}
+            if p.get("visible") and p["y"] / H < 0.85 and any(t[0] == k for t in kept) | (k == "next_aim"):
+                key, u, v = k, p["x"] / W, p["y"] / H
+                break
+        if key is None and kept:
+            key, u, v = kept[0][0], kept[0][1], kept[0][2]
+        if key is None:
+            return shots
+        used = [f["zoom"] for f in sv.frames if f["lens"] == "zoom"]
+        ladder = [z for z in cfg["zoom_ladder"] if z <= cfg["max_zoom"] and all(abs(z - x) > 0.6 for x in used)]
+        need = min(cfg["min_zoom_shots"], cfg["max_zoom_shots"]) - shots
+        if need < len(ladder):       # spread over the range, always up to the top zoom (25x)
+            ladder = sorted({ladder[round(i * (len(ladder) - 1) / max(1, need - 1))] for i in range(need)})
+        if not ladder:
+            return shots
+        pos = self.aim_fixed_point(u, v, ladder[0], cfg, since)
+        if not pos:
+            return shots
+        zoom = ladder[0]
+        for nz in ladder:
+            if shots >= cfg["min_zoom_shots"] or shots >= cfg["max_zoom_shots"]:
+                break
+            if nz != zoom or not pos:
+                self.check_operator(since)
+                self.cam.ptz_goto(pos["azimuth"], pos["elevation"], int(round(nz * 10)))
+                self.settle(nz, cfg)
+                pos = self.cam.ptz_settled(timeout=10) or dict(pos, absoluteZoom=int(nz * 10))
+                zoom = nz
+            r = self.shoot(sv, f"zoom{zoom:g}x_ladder_{key}", zoom, pos, context, since)
+            shots += 1
+            p = (r or {}).get(key) if key in ("taper_start", "next_aim", "zone_end") else None
+            if p and p.get("visible"):           # re-centre on the target for the next, tighter zoom
+                w, h = r.get("image_size") or [2560, 1440]
+                pan, tilt = dc.Camera.frame_to_angles(p["x"] / w, p["y"] / h, zoom, cfg)
+                pos = dict(pos, azimuth=(pos["azimuth"] + round(pan * 10)) % 3600,
+                           elevation=pos["elevation"] + round(tilt * 10))
+        return shots
+
     # ── the survey ──
     def survey(self, fixed_jpeg: bytes, cfg):
         sv = Survey(self.cam, self.api)
@@ -674,6 +726,9 @@ class Watcher:
                 shots += 1
                 steps += 1
                 follow_from = (nr, npos, zoom) if nr else None
+
+            # zoom ladder: the same work zone at many zooms (training data)
+            shots = self.zoom_ladder(sv, res, kept, W, H, shots, context, cfg, since)
         except UselessView as e:
             reason = str(e)
             home = reason
